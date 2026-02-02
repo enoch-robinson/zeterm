@@ -46,6 +46,30 @@ impl TerminalPaneManager {
         !self.terminal_panes.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.terminal_panes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.terminal_panes.is_empty()
+    }
+
+    pub fn get(&self, pane_id: PaneId) -> Option<&TerminalPaneData> {
+        self.terminal_panes.get(&pane_id)
+    }
+
+    pub fn contains(&self, pane_id: PaneId) -> bool {
+        self.terminal_panes.contains_key(&pane_id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&PaneId, &TerminalPaneData)> {
+        self.terminal_panes.iter()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &TerminalPaneData> {
+        self.terminal_panes.values()
+    }
+
     pub fn pane_ids_for_tab(&self, tab_id: TabId) -> Vec<PaneId> {
         self.terminal_panes
             .iter()

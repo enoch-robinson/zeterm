@@ -51,9 +51,6 @@ pub struct MainWindow {
     /// 每个 Tab 的 SplitView（TabId -> SplitView）
     split_views: HashMap<TabId, Entity<SplitView>>,
 
-    /// 终端面板数据（PaneId -> TerminalPaneData）
-    terminal_panes: HashMap<PaneId, TerminalPaneData>,
-
     /// 终端面板管理器
     terminal_pane_manager: TerminalPaneManager,
 
@@ -90,7 +87,7 @@ impl std::fmt::Debug for MainWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MainWindow")
             .field("host_list_view", &self.host_list_view)
-            .field("terminal_panes_count", &self.terminal_panes.len())
+            .field("terminal_panes_count", &self.terminal_pane_manager.len())
             .field("split_views_count", &self.split_views.len())
             .field("show_sidebar", &self.show_sidebar)
             .field("show_tab_bar", &self.show_tab_bar)
@@ -140,7 +137,6 @@ impl MainWindow {
             tab_manager,
             tab_view,
             split_views: HashMap::new(),
-            terminal_panes: HashMap::new(),
             terminal_pane_manager: TerminalPaneManager::new(),
             _connection_manager: ConnectionManager,
             status_bar,
@@ -536,18 +532,6 @@ impl MainWindow {
         // 清理该 Tab 下的所有终端面板
         self.terminal_pane_manager.cleanup_tab(tab_id);
 
-        // 从主 terminal_panes 中移除
-        let pane_ids_to_remove: Vec<PaneId> = self
-            .terminal_panes
-            .iter()
-            .filter(|(_, data)| data.tab_id == tab_id)
-            .map(|(id, _)| *id)
-            .collect();
-
-        for pane_id in pane_ids_to_remove {
-            self.terminal_panes.remove(&pane_id);
-        }
-
         // 从 TabView 中移除所有终端视图
         self.tab_view.update(cx, |view, _cx| {
             view.unregister_all_terminal_views(tab_id);
@@ -701,7 +685,7 @@ impl MainWindow {
         });
 
         // 存储终端面板数据
-        self.terminal_panes.insert(
+        self.terminal_pane_manager.add_pane(
             pane_id,
             TerminalPaneData {
                 terminal_view: terminal_view.clone(),
@@ -770,7 +754,7 @@ impl MainWindow {
 
     /// 关闭指定终端面板
     pub fn close_terminal_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        if let Some(pane_data) = self.terminal_panes.remove(&pane_id) {
+        if let Some(pane_data) = self.terminal_pane_manager.remove_pane(pane_id) {
             let tab_id = pane_data.tab_id;
 
             // 从 SplitView 中移除
@@ -799,7 +783,7 @@ impl MainWindow {
         // 如果当前 Tab 没有更多面板，更新状态
         if let Some(tab_id) = self.active_tab_id(cx) {
             let has_panes = self
-                .terminal_panes
+                .terminal_pane_manager
                 .values()
                 .any(|data| data.tab_id == tab_id);
 
@@ -823,6 +807,11 @@ impl MainWindow {
     /// 检查是否已连接
     pub fn is_connected(&self) -> bool {
         self.terminal_pane_manager.is_connected()
+    }
+
+    /// 获取所有面板数量
+    pub fn pane_count(&self) -> usize {
+        self.terminal_pane_manager.len()
     }
 
     // ==================== 分屏操作 ====================
@@ -891,7 +880,7 @@ impl MainWindow {
         });
 
         // 存储终端面板数据
-        self.terminal_panes.insert(
+        self.terminal_pane_manager.add_pane(
             new_pane_id,
             TerminalPaneData {
                 terminal_view: terminal_view.clone(),
@@ -1082,7 +1071,7 @@ impl MainWindow {
     /// 同步终端视图的主题
     fn sync_terminal_themes(&mut self, cx: &mut Context<Self>) {
         let terminal_theme = self.theme_manager.terminal_theme().clone();
-        for pane_data in self.terminal_panes.values() {
+        for pane_data in self.terminal_pane_manager.values() {
             pane_data.terminal_view.update(cx, |view, _cx| {
                 view.set_theme(terminal_theme.clone());
             });
