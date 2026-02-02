@@ -221,6 +221,10 @@ pub enum StorageError {
     /// IO 错误
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// 数据库已初始化
+    #[error("Database already initialized")]
+    AlreadyInitialized,
 }
 
 /// 配置错误

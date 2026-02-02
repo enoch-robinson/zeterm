@@ -101,7 +101,11 @@ fn main() {
             process::exit(1);
         },
     };
-    app::init_global_database(database);
+    if let Err(e) = app::init_global_database(database) {
+        error!("Failed to initialize global database: {}", e);
+        eprintln!("Fatal error: {}", e);
+        process::exit(1);
+    }
     info!("Global database initialized and ready for use");
 
     // 初始化 GPUI 应用

@@ -22,7 +22,7 @@ async fn test_global_database_singleton() {
     db.init().await.expect("Failed to initialize database");
 
     // 初始化全局数据库
-    app::init_global_database(Arc::new(db));
+    app::init_global_database(Arc::new(db)).expect("Failed to initialize global database");
 
     // 获取全局数据库实例
     let db1 = app::global_database().expect("Global database should be initialized");
@@ -35,10 +35,9 @@ async fn test_global_database_singleton() {
     );
 }
 
-/// 测试重复初始化全局数据库会 panic
+/// 测试重复初始化全局数据库会返回错误
 #[tokio::test]
-#[should_panic(expected = "Database already initialized")]
-async fn test_global_database_double_init_panics() {
+async fn test_global_database_double_init_returns_error() {
     let db1 = Database::new(std::path::PathBuf::from(":memory:"))
         .await
         .expect("Failed to create database");
@@ -47,8 +46,26 @@ async fn test_global_database_double_init_panics() {
         .await
         .expect("Failed to create database");
 
-    app::init_global_database(Arc::new(db1));
-    app::init_global_database(Arc::new(db2)); // 应该 panic
+    // 第一次初始化应该成功
+    assert!(
+        app::init_global_database(Arc::new(db1)).is_ok(),
+        "First initialization should succeed"
+    );
+
+    // 第二次初始化应该返回错误
+    let result = app::init_global_database(Arc::new(db2));
+    assert!(
+        result.is_err(),
+        "Second initialization should return an error"
+    );
+
+    // 验证错误类型
+    match result {
+        Err(zeterm_core::errors::StorageError::AlreadyInitialized) => {
+            // 预期的错误类型
+        },
+        _ => panic!("Expected StorageError::AlreadyInitialized"),
+    }
 }
 
 /// 测试 MainWindow 和 HostListView 的类型正确性

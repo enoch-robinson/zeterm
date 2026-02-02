@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::sync::{Arc, OnceLock};
+use zeterm_core::errors::StorageError;
 use zeterm_storage::{Database, KeyringSecretStore, SecretHelper};
 #[cfg(target_os = "windows")]
 use zeterm_storage::{SqliteSecretStore, default_secret_helper_windows};
@@ -23,22 +24,22 @@ static GLOBAL_DATABASE: OnceLock<Arc<Database>> = OnceLock::new();
 
 /// 初始化全局数据库
 ///
-/// 只能调用一次，重复调用会 panic。
+/// 只能调用一次，重复调用会返回错误。
 ///
-/// # Panics
+/// # Errors
 ///
-/// 如果数据库已经初始化，会 panic。
+/// 如果数据库已经初始化，返回 `StorageError::AlreadyInitialized`。
 ///
 /// # Example
 ///
 /// ```ignore
 /// let db = Database::with_default_path().await?;
-/// app::init_global_database(Arc::new(db));
+/// app::init_global_database(Arc::new(db))?;
 /// ```
-pub fn init_global_database(db: Arc<Database>) {
-    if GLOBAL_DATABASE.set(db).is_err() {
-        panic!("Database already initialized");
-    }
+pub fn init_global_database(db: Arc<Database>) -> Result<(), StorageError> {
+    GLOBAL_DATABASE
+        .set(db)
+        .map_err(|_| StorageError::AlreadyInitialized)
 }
 
 /// 获取全局数据库实例
