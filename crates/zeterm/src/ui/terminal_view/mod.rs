@@ -16,6 +16,7 @@
 //! - 管理焦点状态
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use alacritty_terminal::grid::Dimensions;
 use gpui::{
@@ -252,6 +253,9 @@ impl TerminalView {
             render_config.font_size
         );
 
+        // 启动渲染轮询任务，确保终端数据更新能及时显示
+        Self::spawn_render_polling(cx);
+
         Self {
             coordinator,
             focus_handle: cx.focus_handle(),
@@ -466,6 +470,32 @@ impl TerminalView {
     /// 获取会话协调器
     pub fn coordinator(&self) -> &Arc<SessionCoordinator> {
         &self.coordinator
+    }
+
+    /// 启动渲染轮询任务
+    ///
+    /// 定期检查 coordinator 的脏标记，当有新数据时触发 UI 重绘。
+    /// 这是必要的，因为数据泵在异步任务中运行，无法直接调用 cx.notify()。
+    pub fn spawn_render_polling(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut interval = tokio::time::interval(Duration::from_millis(16)); // ~60fps
+
+            loop {
+                interval.tick().await;
+
+                // 检查脏标记并触发重绘
+                let needs_redraw = this
+                    .update(cx, |this, _cx| this.coordinator.check_and_clear_dirty())
+                    .ok();
+
+                if needs_redraw == Some(true) {
+                    let _ = this.update(cx, |_this, cx| {
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     //========== Phase 4:鼠标事件处理 ==========
