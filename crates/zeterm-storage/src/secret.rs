@@ -33,7 +33,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use zeterm_core::config::PasswordRef;
 
 use crate::Database;
@@ -197,7 +197,26 @@ impl KeyringSecretStore {
 
     /// 创建 keyring Entry
     fn entry(&self, key: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new(&self.service, key).context("创建密钥链条目失败")
+        debug!(service = %self.service, key = %key, "Creating keyring entry");
+        let entry = keyring::Entry::new(&self.service, key).context("创建密钥链条目失败")?;
+        info!(service = %self.service, key = %key, "Keyring entry created successfully");
+        Ok(entry)
+    }
+
+    /// 诊断：检查特定 key 是否存在于 keychain 中
+    pub fn diagnose_key(&self, key: &str) {
+        info!(service = %self.service, key = %key, "=== Keychain Diagnostic ===");
+        match self.get_password(key) {
+            Ok(Some(pwd)) => {
+                info!(key = %key, password_len = pwd.len(), "✓ Password found in keychain");
+            },
+            Ok(None) => {
+                warn!(key = %key, "✗ Password NOT found in keychain");
+            },
+            Err(e) => {
+                error!(key = %key, error = %e, "✗ Error accessing keychain");
+            },
+        }
     }
 }
 
@@ -209,33 +228,36 @@ impl Default for KeyringSecretStore {
 
 impl SecretStore for KeyringSecretStore {
     fn set_password(&self, key: &str, password: &str) -> Result<()> {
-        debug!(key = %key, "Storing password in keyring");
+        debug!(key = %key, service = %self.service, "Storing password in keyring");
 
         let entry = self.entry(key)?;
+        info!(key = %key, service = %self.service, "Keyring entry created, attempting to store password");
         entry
             .set_password(password)
-            .with_context(|| format!("存储密码失败: {}", key))?;
+            .with_context(|| format!("存储密码失败: service={}, key={}", self.service, key))?;
 
-        info!(key = %key, "Password stored successfully");
+        info!(key = %key, service = %self.service, "Password stored successfully");
         Ok(())
     }
 
     fn get_password(&self, key: &str) -> Result<Option<String>> {
-        debug!(key = %key, "Retrieving password from keyring");
+        debug!(key = %key, service = %self.service, "Retrieving password from keyring");
 
         let entry = self.entry(key)?;
+        info!(key = %key, service = %self.service, "Keyring entry created, attempting to retrieve password");
         match entry.get_password() {
             Ok(password) => {
-                debug!(key = %key, "Password retrieved successfully");
+                info!(key = %key, service = %self.service, password_len = password.len(), "Password retrieved successfully");
                 Ok(Some(password))
             },
             Err(keyring::Error::NoEntry) => {
-                debug!(key = %key, "Password not found");
+                warn!(key = %key, service = %self.service, "Password not found in keyring");
                 Ok(None)
             },
             Err(e) => {
-                warn!(key = %key, error = %e, "Failed to retrieve password");
-                Err(e).with_context(|| format!("获取密码失败: {}", key))
+                error!(key = %key, service = %self.service, error = %e, "Failed to retrieve password from keyring");
+                Err(e)
+                    .with_context(|| format!("获取密码失败: service={}, key={}", self.service, key))
             },
         }
     }
@@ -751,6 +773,52 @@ impl SecretHelper<MemorySecretStore> {
 impl Default for SecretHelper<KeyringSecretStore> {
     fn default() -> Self {
         Self::with_keyring()
+    }
+}
+
+impl SecretHelper<KeyringSecretStore> {
+    /// 诊断 keychain 中特定 key 的状态
+    pub fn diagnose_key(&self, key: &str) {
+        info!(service = "zeterm", key = %key, "=== Keychain Diagnostic ===");
+
+        let store = self.store();
+        match store.get_password(key) {
+            Ok(Some(pwd)) => {
+                info!(key = %key, password_len = pwd.len(), "✓ Password found in keychain");
+            },
+            Ok(None) => {
+                warn!(key = %key, "✗ Password NOT found in keychain");
+            },
+            Err(e) => {
+                error!(key = %key, error = %e, "✗ Error accessing keychain");
+            },
+        }
+    }
+
+    /// 对比保存和读取时使用的 key 是否一致
+    pub fn verify_key_consistency(&self, username: &str, host: &str, port: u16, stored_key: &str) {
+        let expected_key = SecretKeyGenerator::host_password(username, host, port);
+
+        info!(
+            username = %username,
+            host = %host,
+            port = %port,
+            expected_key = %expected_key,
+            stored_key = %stored_key,
+            "=== Key Consistency Check ==="
+        );
+
+        if expected_key == stored_key {
+            info!("✓ Keys match");
+        } else {
+            error!("✗ Keys DO NOT match!");
+            error!("  Expected: {}", expected_key);
+            error!("  Stored:   {}", stored_key);
+        }
+
+        // 检查两个 key 是否都能在 keychain 中找到
+        self.diagnose_key(&expected_key);
+        self.diagnose_key(stored_key);
     }
 }
 

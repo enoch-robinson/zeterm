@@ -13,6 +13,8 @@ use zeterm_core::config::PasswordRef;
 use zeterm_core::entities::{AuthConfig, HostConfig, TerminalSize};
 use zeterm_core::errors::ConnectionError;
 use zeterm_ssh::{AuthMethod, HostKeyConfirmCallback, SshConfig, SshConnection};
+use zeterm_storage::SecretStore;
+use zeterm_storage::secret::SecretKeyGenerator;
 
 use crate::app::session::SessionCoordinator;
 use crate::app::{global_secret_helper, runtime};
@@ -223,17 +225,112 @@ impl ConnectionManager {
             ));
         };
 
+        info!(
+            host = %host.name,
+            username = %host.username,
+            host_addr = %host.host,
+            port = %host.port,
+            "Converting HostConfig to SshConfig"
+        );
+
         // 转换认证方式
         let auth_method = match &host.auth_config {
             AuthConfig::Password { password_ref } => {
-                debug!("解析密码认证: {}", password_ref);
+                info!(
+                    host = %host.name,
+                    password_ref = %password_ref,
+                    "Parsing password authentication"
+                );
                 let parsed_ref = PasswordRef::parse(password_ref);
-                let password = secret_helper
-                    .resolve_password_ref(&parsed_ref)
-                    .map_err(|e| ConnectionError::Configuration(format!("密码解析失败: {}", e)))?
-                    .ok_or_else(|| {
-                        ConnectionError::Authentication("无法获取密码，请检查密码配置".into())
-                    })?;
+                info!(
+                    host = %host.name,
+                    parsed_ref = ?parsed_ref,
+                    "PasswordRef parsed"
+                );
+                let password = match secret_helper.resolve_password_ref(&parsed_ref) {
+                    Ok(Some(pwd)) => {
+                        info!(
+                            host = %host.name,
+                            password_len = pwd.len(),
+                            "Password resolved successfully from keychain"
+                        );
+                        pwd
+                    },
+                    Ok(None) => {
+                        error!(
+                            host = %host.name,
+                            password_ref = %password_ref,
+                            parsed_ref = ?parsed_ref,
+                            "Password not found in keychain"
+                        );
+
+                        // 诊断：检查 key 是否一致
+                        if let PasswordRef::Keychain(stored_key) = &parsed_ref {
+                            let expected_key = SecretKeyGenerator::host_password(
+                                &host.username,
+                                &host.host,
+                                host.port,
+                            );
+                            error!(
+                                host = %host.name,
+                                expected_key = %expected_key,
+                                stored_key = %stored_key,
+                                keys_match = (expected_key == *stored_key),
+                                "Key consistency diagnostic"
+                            );
+
+                            // 尝试诊断 keychain 访问
+                            use zeterm_storage::secret::KeyringSecretStore;
+                            let store = KeyringSecretStore::new();
+                            match store.get_password(&expected_key) {
+                                Ok(Some(_)) => error!(
+                                    key = %expected_key,
+                                    "Password found with expected key!"
+                                ),
+                                Ok(None) => error!(
+                                    key = %expected_key,
+                                    "Password NOT found with expected key"
+                                ),
+                                Err(e) => error!(
+                                    key = %expected_key,
+                                    error = %e,
+                                    "Error accessing keychain with expected key"
+                                ),
+                            }
+                            match store.get_password(stored_key) {
+                                Ok(Some(_)) => error!(
+                                    key = %stored_key,
+                                    "Password found with stored key!"
+                                ),
+                                Ok(None) => error!(
+                                    key = %stored_key,
+                                    "Password NOT found with stored key"
+                                ),
+                                Err(e) => error!(
+                                    key = %stored_key,
+                                    error = %e,
+                                    "Error accessing keychain with stored key"
+                                ),
+                            }
+                        }
+
+                        return Err(ConnectionError::Authentication(
+                            "无法获取密码，请检查密码配置".into(),
+                        ));
+                    },
+                    Err(e) => {
+                        error!(
+                            host = %host.name,
+                            password_ref = %password_ref,
+                            error = %e,
+                            "Failed to resolve password from keychain"
+                        );
+                        return Err(ConnectionError::Configuration(format!(
+                            "密码解析失败: {}",
+                            e
+                        )));
+                    },
+                };
                 AuthMethod::Password(password)
             },
             AuthConfig::PublicKey {
