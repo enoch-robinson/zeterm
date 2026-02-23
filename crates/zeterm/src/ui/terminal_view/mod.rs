@@ -477,11 +477,10 @@ impl TerminalView {
     /// 定期检查 coordinator 的脏标记，当有新数据时触发 UI 重绘。
     /// 这是必要的，因为数据泵在异步任务中运行，无法直接调用 cx.notify()。
     pub fn spawn_render_polling(cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let mut interval = tokio::time::interval(Duration::from_millis(16)); // ~60fps
-
             loop {
-                interval.tick().await;
+                executor.timer(Duration::from_millis(16)).await; // ~60fps
 
                 // 检查脏标记并触发重绘
                 let needs_redraw = this
