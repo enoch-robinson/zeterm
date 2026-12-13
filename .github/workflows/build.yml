@@ -2,7 +2,7 @@ name: Build
 
 on:
     push:
-        branches: [main, master]
+        branches: [main, master, dev, 'feat/**', 'fix/**', 'chore/**', 'release/**']
         tags:
             - "v*"
     pull_request:
@@ -16,7 +16,40 @@ env:
     CARGO_TERM_COLOR: always
 
 jobs:
+    quality:
+        name: Quality
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+                  fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+            - name: Validate release tag and main ancestry
+              if: github.ref_type == 'tag'
+              run: |
+                  python3 scripts/release_version.py "$GITHUB_REF_NAME"
+                  git merge-base --is-ancestor HEAD origin/main
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt, clippy
+            - name: Install Linux dependencies and NSH CLI
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y libgtk-4-dev libssl-dev pkg-config cmake
+                  cd "$RUNNER_TEMP"
+                  curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz -o nsh.tar.gz
+                  echo 'd6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200  nsh.tar.gz' | sha256sum -c -
+                  tar -xzf nsh.tar.gz
+                  echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: quality
+            - run: bash scripts/verify.sh
+
     build:
+        needs: quality
+        if: github.event_name != 'push' || github.ref_type == 'tag' || github.ref_name == 'main' || github.ref_name == 'master'
         name: Build - ${{ matrix.platform.name }}
         runs-on: ${{ matrix.platform.os }}
         strategy:
@@ -42,7 +75,7 @@ jobs:
                       ext: ""
 
                     - name: macOS ARM64
-                      os: macos-14
+                      os: macos-latest
                       target: aarch64-apple-darwin
                       artifact: zeterm-macos-arm64
                       ext: ""
@@ -50,6 +83,8 @@ jobs:
         steps:
             - name: Checkout repository
               uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
 
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@stable
@@ -65,16 +100,6 @@ jobs:
                     libssl-dev \
                     pkg-config \
                     cmake
-
-            - name: Install Windows dependencies
-              if: runner.os == 'Windows'
-              run: |
-                  choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System'
-
-            - name: Install macOS dependencies
-              if: runner.os == 'macOS'
-              run: |
-                  brew install cmake
 
             - name: Setup Rust cache
               uses: Swatinem/rust-cache@v2
@@ -103,43 +128,40 @@ jobs:
               with:
                   name: ${{ matrix.platform.artifact }}
                   path: artifacts/
+                  if-no-files-found: error
                   retention-days: 7
 
     release:
-        name: Create Release
+        name: Draft release
         needs: build
-        if: startsWith(github.ref, 'refs/tags/v')
-        runs-on: ubuntu-latest
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        runs-on: ubuntu-24.04
         permissions:
             contents: write
-
         steps:
-            - name: Download all artifacts
-              uses: actions/download-artifact@v4
+            - uses: actions/download-artifact@v4
               with:
                   path: artifacts
-
-            - name: Prepare release files
+                  pattern: zeterm-*
+            - name: Package all four targets
               run: |
-                  cd artifacts
-                  for dir in */; do
-                    name="${dir%/}"
-                    cd "$name"
-                    if [ -f "zeterm.exe" ]; then
-                      zip "../${name}.zip" zeterm.exe
-                    else
-                      tar -czvf "../${name}.tar.gz" zeterm
-                    fi
-                    cd ..
+                  mkdir dist
+                  for platform in linux-x64 macos-x64 macos-arm64; do
+                      dir="artifacts/zeterm-$platform"
+                      test -s "$dir/zeterm"
+                      chmod 755 "$dir/zeterm"
+                      tar -czf "dist/zeterm-$GITHUB_REF_NAME-$platform.tar.gz" -C "$dir" zeterm
                   done
-
-            - name: Create GitHub Release
-              uses: softprops/action-gh-release@v2
-              with:
-                  files: |
-                      artifacts/*.zip
-                      artifacts/*.tar.gz
-                  draft: false
-                  prerelease: ${{ contains(github.ref, '-') }}
-                  generate_release_notes: true
-
+                  exe=artifacts/zeterm-windows-x64/zeterm.exe
+                  test -s "$exe"
+                  zip -j "dist/zeterm-$GITHUB_REF_NAME-windows-x64.zip" "$exe"
+                  cd dist
+                  sha256sum -- *.zip *.tar.gz > SHA256SUMS
+                  sha256sum -c SHA256SUMS
+            - name: Create draft for the verified tag
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  args=(--draft --verify-tag --generate-notes)
+                  if [[ "$GITHUB_REF_NAME" == *-* ]]; then args+=(--prerelease); fi
+                  gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${args[@]}" dist/*
