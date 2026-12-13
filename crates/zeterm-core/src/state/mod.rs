@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 /// 连接状态
 ///
 /// 表示终端连接的生命周期状态。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionState {
     /// 空闲状态，未连接
+    #[default]
     Idle,
 
     /// 正在建立 TCP 连接
@@ -83,12 +84,6 @@ impl ConnectionState {
             Self::Connected { .. } => UiConnectionStatus::Online,
             Self::Reconnecting { .. } => UiConnectionStatus::Reconnecting,
         }
-    }
-}
-
-impl Default for ConnectionState {
-    fn default() -> Self {
-        Self::Idle
     }
 }
 

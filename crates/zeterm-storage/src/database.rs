@@ -39,11 +39,11 @@ impl Database {
         info!("初始化数据库连接: {:?}", db_path);
 
         // 确保数据库目录存在
-        if let Some(parent) = db_path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent).context("创建数据库目录失败")?;
-                debug!("创建数据库目录: {:?}", parent);
-            }
+        if let Some(parent) = db_path.parent()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent).context("创建数据库目录失败")?;
+            debug!("创建数据库目录: {:?}", parent);
         }
 
         // 配置 SQLite 连接选项

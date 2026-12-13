@@ -2,19 +2,22 @@
 //!
 //! 实现基于 russh 的 SSH 连接，实现 TerminalConnection trait。
 
+use crate::handler::Block;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use parking_lot::Mutex;
-use russh::Channel;
 use russh::client::{self, Handle, Msg};
+use russh::keys::{Algorithm, HashAlg};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 // 条件编译：平台特定的 stream 类型
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use zeterm_core::errors::ConnectionError;
@@ -22,15 +25,13 @@ use zeterm_core::traits::{ConnectionInfo, ConnectionType, TerminalConnection};
 
 use crate::agent::{get_agent_socket_path, is_agent_available};
 use crate::config::{AuthMethod, SshConfig};
-use crate::handler::{DataReceiver, HostKeyConfirmCallback, SshHandler, create_data_channel};
+use crate::handler::{HostKeyConfirmCallback, SshHandler};
 use crate::keepalive::{KeepaliveCallback, KeepaliveConfig, KeepaliveEvent, KeepaliveManager};
 
 /// 连接心跳回调
 ///
 /// 处理心跳事件，在连接丢失时更新连接状态
 struct ConnectionKeepaliveCallback {
-    /// 主机名（用于日志）
-    host: String,
     /// 连接状态标志
     connected: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -39,43 +40,111 @@ impl KeepaliveCallback for ConnectionKeepaliveCallback {
     fn on_event(&self, event: KeepaliveEvent) {
         match event {
             KeepaliveEvent::Started => {
-                info!("Keepalive started for {}", self.host);
+                info!("Keepalive started");
             },
             KeepaliveEvent::Sent { seq } => {
-                debug!("Keepalive #{} sent to {}", seq, self.host);
+                debug!("Keepalive #{} sent", seq);
             },
             KeepaliveEvent::Received { seq, rtt } => {
-                debug!(
-                    "Keepalive #{} received from {}, RTT: {:?}",
-                    seq, self.host, rtt
-                );
+                debug!("Keepalive #{} received, RTT: {:?}", seq, rtt);
             },
             KeepaliveEvent::Timeout { missed_count } => {
-                warn!(
-                    "Keepalive timeout for {} (missed: {})",
-                    self.host, missed_count
-                );
+                warn!("Keepalive timeout (missed: {})", missed_count);
             },
             KeepaliveEvent::ConnectionLost => {
-                error!("Connection lost to {} (keepalive failed)", self.host); // 更新连接状态
+                error!("Connection lost (keepalive failed)"); // 更新连接状态
                 self.connected
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             },
             KeepaliveEvent::Stopped => {
-                info!("Keepalive stopped for {}", self.host);
+                info!("Keepalive stopped");
             },
         }
     }
 }
 
+/// russh forwards each packet to both Handler and Channel. Use only the
+/// channel's bounded queue; an unread duplicate stalls the transport.
+async fn request_reply(
+    channel: &mut Channel<Msg>,
+    stage: &str,
+    early: &mut Vec<u8>,
+) -> Result<(), ConnectionError> {
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                if early.len() + data.len() > 1024 * 1024 {
+                    return Err(ConnectionError::Connection(
+                        "Excessive data before shell startup".into(),
+                    ));
+                }
+                early.extend_from_slice(&data);
+            },
+            None | Some(ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close) => {
+                return Err(ConnectionError::Connection(format!(
+                    "{stage} request rejected or closed"
+                )));
+            },
+            _ => {},
+        }
+    }
+}
+
+type Output = BoxStream<'static, Result<Vec<u8>, ConnectionError>>;
+
+fn terminal_output(
+    reader: ChannelReadHalf,
+    early: Vec<u8>,
+    status: Arc<Mutex<Option<u32>>>,
+) -> Output {
+    let prefix = futures::stream::iter((!early.is_empty()).then_some(Ok(early)));
+    let packets = futures::stream::unfold((reader, status), |(mut reader, status)| async move {
+        loop {
+            match reader.wait().await? {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    return Some((Ok(data.to_vec()), (reader, status)));
+                },
+                ChannelMsg::ExitStatus { exit_status } => *status.lock() = Some(exit_status),
+                ChannelMsg::Close => return None,
+                ChannelMsg::Eof => {
+                    // EOF ends data, but the server may still send exit-status before CLOSE.
+                    if status.lock().is_none() {
+                        let late_status = async {
+                            loop {
+                                match reader.wait().await? {
+                                    ChannelMsg::ExitStatus { exit_status } => {
+                                        return Some(exit_status);
+                                    },
+                                    ChannelMsg::Close => return None,
+                                    _ => {},
+                                }
+                            }
+                        };
+                        let result =
+                            tokio::time::timeout(Duration::from_millis(500), late_status).await;
+                        *status.lock() = result.ok().flatten();
+                    }
+                    return None;
+                },
+                _ => {},
+            }
+        }
+    });
+    Box::pin(prefix.chain(packets))
+}
+
 /// SSH 连接内部状态
 struct SshConnectionInner {
+    exit_status: Arc<Mutex<Option<u32>>>,
+    host_key_blocked: Arc<Mutex<Option<Block>>>,
+    pending: Option<CancellationToken>,
     /// SSH 会话句柄
-    session: Option<Handle<SshHandler>>,
+    session: Option<Arc<Handle<SshHandler>>>,
     /// SSH 通道
-    channel: Option<Channel<Msg>>,
+    channel: Option<Arc<ChannelWriteHalf<Msg>>>,
     /// 数据接收器（只能取出一次）
-    data_receiver: Option<DataReceiver>,
+    data_receiver: Option<Output>,
     /// 连接建立时间
     connected_at: Option<Instant>,
     /// 当前终端尺寸
@@ -108,6 +177,9 @@ impl SshConnection {
         Self {
             config,
             inner: Arc::new(Mutex::new(SshConnectionInner {
+                pending: None,
+                exit_status: Arc::default(),
+                host_key_blocked: Arc::default(),
                 session: None,
                 channel: None,
                 data_receiver: None,
@@ -132,6 +204,37 @@ impl SshConnection {
         self.host_key_confirm_callback = Some(callback);
     }
 
+    /// 本次连接收到的远程退出码；未收到时为 None。
+    pub fn exit_status(&self) -> Option<u32> {
+        *self.inner.lock().exit_status.lock()
+    }
+
+    /// 本次连接是否被 known_hosts 检查阻止。
+    pub fn host_key_blocked(&self) -> bool {
+        self.inner.lock().host_key_blocked.lock().is_some()
+    }
+
+    /// Same verification snapshot as the rejection, never a later read of the file.
+    pub fn changed_fingerprints(&self) -> Option<(String, String)> {
+        match self.inner.lock().host_key_blocked.lock().as_ref()? {
+            Block::Changed { saved, received } => Some((saved.clone(), received.clone())),
+            Block::Unverified => None,
+        }
+    }
+
+    /// 单次连接；无论成功、失败还是中途取消，都清除配置中的口令。
+    pub async fn connect_once(&mut self) -> Result<(), ConnectionError> {
+        struct ClearCredentials<'a>(&'a mut SshConnection);
+        impl Drop for ClearCredentials<'_> {
+            fn drop(&mut self) {
+                self.0.config.clear_credentials();
+            }
+        }
+
+        let guard = ClearCredentials(self);
+        guard.0.connect().await
+    }
+
     /// 建立 SSH 连接
     pub async fn connect(&self) -> Result<(), ConnectionError> {
         // 验证配置
@@ -139,20 +242,46 @@ impl SshConnection {
             .validate()
             .map_err(|e| ConnectionError::Configuration(e.to_string()))?;
 
-        info!("Connecting to {}...", self.config.address());
+        let cancel = CancellationToken::new();
+        let blocked = Arc::new(Mutex::new(None));
+        {
+            let mut inner = self.inner.lock();
+            if inner.session.is_some() || inner.pending.as_ref().is_some_and(|t| !t.is_cancelled())
+            {
+                return Err(ConnectionError::Connection(
+                    "SSH session already active".into(),
+                ));
+            }
+            inner.pending = Some(cancel.clone());
+            inner.host_key_blocked = blocked.clone();
+            inner.exit_status = Arc::default();
+        }
+        // Dropping the connect future also revokes any outstanding trust prompt.
+        let _guard = cancel.clone().drop_guard();
+        tokio::select! {
+            biased;
+            _=cancel.cancelled()=>Err(ConnectionError::Disconnected),
+            result=self.establish(&cancel, blocked)=>result,
+        }
+    }
 
-        // 创建数据通道
-        let (data_sender, data_receiver) = create_data_channel();
+    async fn establish(
+        &self,
+        cancel: &CancellationToken,
+        blocked: Arc<Mutex<Option<Block>>>,
+    ) -> Result<(), ConnectionError> {
+        info!("Opening SSH connection");
 
-        // 创建 SSH Handler
-        let mut handler = SshHandler::new(
-            data_sender,
+        let mut handler = SshHandler::with_sender(
+            None,
             self.config.host_key_verification.clone(),
             self.config.host.clone(),
             self.config.port,
             self.config.allow_insecure,
         );
 
+        handler.pending = Some(cancel.clone());
+        handler.host_key_blocked = blocked;
         // 设置主机密钥确认回调
         if let Some(ref callback) = self.host_key_confirm_callback {
             handler.set_host_key_confirm_callback(callback.clone());
@@ -177,59 +306,69 @@ impl SshConnection {
 
         info!("SSH handshake completed, authenticating...");
 
-        // 执行认证
-        self.authenticate(&mut session).await?;
+        let (channel, early) = tokio::time::timeout(self.config.connect_timeout, async {
+            let mut early = Vec::new();
+            self.authenticate(&mut session).await?;
 
-        info!("Authentication successful, opening channel...");
+            info!("Authentication successful, opening channel...");
 
-        // 打开会话通道
-        let channel = session
-            .channel_open_session()
-            .await
-            .map_err(|e| ConnectionError::Connection(e.to_string()))?;
+            // 打开会话通道
+            let mut channel = session
+                .channel_open_session()
+                .await
+                .map_err(|e| ConnectionError::Connection(e.to_string()))?;
 
-        // 请求 PTY
-        channel
-            .request_pty(
-                false,
-                &self.config.terminal_type,
-                self.config.terminal_cols as u32,
-                self.config.terminal_rows as u32,
-                0,
-                0,
-                &[],
-            )
-            .await
-            .map_err(|e| ConnectionError::Connection(format!("Failed to request PTY: {}", e)))?;
+            // 请求 PTY
+            channel
+                .request_pty(
+                    true,
+                    &self.config.terminal_type,
+                    self.config.terminal_cols as u32,
+                    self.config.terminal_rows as u32,
+                    0,
+                    0,
+                    &[],
+                )
+                .await
+                .map_err(|e| {
+                    ConnectionError::Connection(format!("Failed to request PTY: {}", e))
+                })?;
 
-        // 请求 Shell
-        channel
-            .request_shell(false)
-            .await
-            .map_err(|e| ConnectionError::Connection(format!("Failed to request shell: {}", e)))?;
+            request_reply(&mut channel, "PTY", &mut early).await?;
+            // 请求 Shell
+            channel.request_shell(true).await.map_err(|e| {
+                ConnectionError::Connection(format!("Failed to request shell: {}", e))
+            })?;
 
+            request_reply(&mut channel, "Shell", &mut early).await?;
+            Ok::<_, ConnectionError>((channel, early))
+        })
+        .await
+        .map_err(|_| ConnectionError::Timeout)??;
         info!("SSH session established on channel {:?}", channel.id());
 
+        let (reader, writer) = channel.split();
         // 更新内部状态
         {
             let mut inner = self.inner.lock();
-            inner.session = Some(session);
-            inner.channel = Some(channel);
-            inner.data_receiver = Some(data_receiver);
+            if cancel.is_cancelled() {
+                return Err(ConnectionError::Disconnected);
+            }
+            inner.pending = None;
+            inner.session = Some(Arc::new(session));
+            inner.channel = Some(Arc::new(writer));
+            inner.data_receiver = Some(terminal_output(reader, early, inner.exit_status.clone()));
             inner.connected_at = Some(Instant::now());
+            self.connected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.start_keepalive(&mut inner);
         }
-
-        self.connected
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-
-        // 启动心跳保活
-        self.start_keepalive();
 
         Ok(())
     }
 
     /// 启动心跳保活
-    fn start_keepalive(&self) {
+    fn start_keepalive(&self, state: &mut SshConnectionInner) {
         let keepalive_interval = match self.config.keepalive_interval {
             Some(interval) => interval,
             None => {
@@ -248,7 +387,6 @@ impl SshConnection {
         // 获取 session 的克隆用于心跳发送
         let inner = self.inner.clone();
         let connected = self.connected.clone();
-        let host = self.config.host.clone();
 
         // 创建心跳发送函数
         // 注意：russh 的 Handle 不支持 Clone，所以我们只检查连接状态标志
@@ -257,7 +395,6 @@ impl SshConnection {
         let send_keepalive = move || {
             let inner = inner.clone();
             let connected = connected.clone();
-            let host = host.clone();
 
             async move {
                 // 检查连接状态标志
@@ -274,7 +411,7 @@ impl SshConnection {
                 if has_session {
                     // russh 的 Config 中已经配置了 keepalive，会自动发送心跳
                     // 这里只是确认连接仍然活跃
-                    debug!("Keepalive check passed for {}", host);
+                    debug!("Keepalive check passed");
                     Ok(())
                 } else {
                     Err("No active session".into())
@@ -284,27 +421,20 @@ impl SshConnection {
 
         // 创建事件回调
         let callback: Arc<dyn KeepaliveCallback> = Arc::new(ConnectionKeepaliveCallback {
-            host: self.config.host.clone(),
             connected: self.connected.clone(),
         });
 
         // 启动心跳管理器
         let handle = manager.start(send_keepalive, Some(callback));
 
-        // 保存管理器和句柄
-        {
-            let mut inner = self.inner.lock();
-            inner.keepalive_manager = Some(manager);
-            inner.keepalive_handle = handle;
-        }
+        state.keepalive_manager = Some(manager);
+        state.keepalive_handle = handle;
 
-        info!("Keepalive started for {}", self.config.host);
+        info!("Keepalive started");
     }
 
     /// 停止心跳保活
-    fn stop_keepalive(&self) {
-        let mut inner = self.inner.lock();
-
+    fn stop_keepalive(inner: &mut SshConnectionInner) {
         // 停止心跳管理器
         if let Some(ref mut manager) = inner.keepalive_manager {
             manager.stop();
@@ -413,10 +543,7 @@ impl SshConnection {
         &self,
         session: &mut Handle<SshHandler>,
     ) -> Result<(), ConnectionError> {
-        info!(
-            "尝试 keyboard-interactive 认证 (用户: {})",
-            self.config.username
-        );
+        info!("尝试 keyboard-interactive 认证");
         warn!("Keyboard-interactive 认证当前仅支持简单密码提示，不支持 2FA/TOTP 动态令牌");
 
         // 获取密码用于响应（如果配置了密码）
@@ -492,10 +619,7 @@ impl SshConnection {
         session: &mut Handle<SshHandler>,
         password: &str,
     ) -> Result<(), ConnectionError> {
-        debug!(
-            "Attempting password authentication for user: {}",
-            self.config.username
-        );
+        debug!("Attempting password authentication");
 
         let auth_result = session
             .authenticate_password(&self.config.username, password)
@@ -512,8 +636,17 @@ impl SshConnection {
         }
     }
 
+    // None on an RSA signing request would select legacy ssh-rsa (SHA-1).
+    // Peers without EXT_INFO can still accept RSA-SHA2-256.
+    async fn rsa_hash(session: &Handle<SshHandler>) -> Result<Option<HashAlg>, ConnectionError> {
+        session
+            .best_supported_rsa_hash()
+            .await
+            .map(|hash| hash.unwrap_or(Some(HashAlg::Sha256)))
+            .map_err(|e| ConnectionError::Connection(e.to_string()))
+    }
+
     /// 公钥认证
-    ///
     /// 支持的密钥类型：
     /// - RSA
     /// - Ed25519
@@ -542,10 +675,7 @@ impl SshConnection {
         key_path: &std::path::Path,
         passphrase: Option<&str>,
     ) -> Result<(), ConnectionError> {
-        debug!(
-            "Attempting public key authentication for user: {} with key: {:?}",
-            self.config.username, key_path
-        );
+        debug!("Attempting public key authentication");
 
         // 加载私钥
         // russh 的 load_secret_key 函数会自动识别密钥类型（RSA、Ed25519、ECDSA 等）
@@ -553,8 +683,16 @@ impl SshConnection {
         let key_pair = russh::keys::load_secret_key(key_path, passphrase)
             .map_err(|e| ConnectionError::Authentication(format!("Failed to load key: {}", e)))?;
 
-        // 创建带哈希算法的私钥
-        let key_with_hash = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), None);
+        let hash = if matches!(key_pair.algorithm(), Algorithm::Rsa { .. }) {
+            Some(Self::rsa_hash(session).await?.ok_or_else(|| {
+                ConnectionError::Authentication(
+                    "Server does not accept RSA SHA-2 signatures".into(),
+                )
+            })?)
+        } else {
+            None
+        };
+        let key_with_hash = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash);
 
         let auth_result = session
             .authenticate_publickey(&self.config.username, key_with_hash)
@@ -577,10 +715,7 @@ impl SshConnection {
         &self,
         session: &mut Handle<SshHandler>,
     ) -> Result<(), ConnectionError> {
-        debug!(
-            "Attempting SSH Agent authentication for user: {}",
-            self.config.username
-        );
+        debug!("Attempting SSH Agent authentication");
 
         // 检查 Agent 是否可用
         if !is_agent_available() {
@@ -595,7 +730,7 @@ impl SshConnection {
             ConnectionError::Authentication(format!("Failed to get agent socket: {}", e))
         })?;
 
-        info!("Connecting to SSH Agent at: {}", socket_path);
+        info!("Connecting to SSH Agent");
 
         // Unix: 使用 UnixStream 连接
         let stream = UnixStream::connect(&socket_path).await.map_err(|e| {
@@ -616,10 +751,7 @@ impl SshConnection {
     ) -> Result<(), ConnectionError> {
         use tokio::net::windows::named_pipe::ClientOptions;
 
-        debug!(
-            "Attempting SSH Agent authentication for user: {}",
-            self.config.username
-        );
+        debug!("Attempting SSH Agent authentication");
 
         // 检查 Agent 是否可用
         if !is_agent_available() {
@@ -634,7 +766,7 @@ impl SshConnection {
             ConnectionError::Authentication(format!("Failed to get agent pipe path: {}", e))
         })?;
 
-        info!("Connecting to SSH Agent at: {}", pipe_path);
+        info!("Connecting to SSH Agent");
 
         // Windows: 使用命名管道连接
         let stream = ClientOptions::new().open(&pipe_path).map_err(|e| {
@@ -672,33 +804,55 @@ impl SshConnection {
         info!("Found {} key(s) in SSH Agent", identities.len());
 
         // 尝试使用每个密钥进行认证
+        let mut rsa_hash = None;
         for (i, identity) in identities.iter().enumerate() {
-            let key_comment = identity.comment();
-            debug!("Trying key {}/{}: {}", i + 1, identities.len(), key_comment);
+            debug!("Trying key {}/{}", i + 1, identities.len());
 
-            // 使用 Agent 进行公钥认证
-            let auth_result = session
-                .authenticate_publickey_with(
-                    &self.config.username,
-                    identity.clone(),
-                    None,
-                    agent_client,
-                )
-                .await;
+            use russh::keys::agent::AgentIdentity;
+            let hash = if matches!(identity.public_key().algorithm(), Algorithm::Rsa { .. }) {
+                if rsa_hash.is_none() {
+                    rsa_hash = Some(Self::rsa_hash(session).await?);
+                }
+                let Some(hash) = rsa_hash.flatten() else {
+                    continue;
+                };
+                Some(hash)
+            } else {
+                None
+            };
+            let auth_result = match identity {
+                AgentIdentity::PublicKey { key, .. } => {
+                    session
+                        .authenticate_publickey_with(
+                            &self.config.username,
+                            key.clone(),
+                            hash,
+                            agent_client,
+                        )
+                        .await
+                },
+                AgentIdentity::Certificate { certificate, .. } => {
+                    session
+                        .authenticate_certificate_with(
+                            &self.config.username,
+                            certificate.clone(),
+                            hash,
+                            agent_client,
+                        )
+                        .await
+                },
+            };
 
             match auth_result {
                 Ok(result) if result.success() => {
-                    info!(
-                        "SSH Agent authentication successful with key: {}",
-                        key_comment
-                    );
+                    info!("SSH Agent authentication successful");
                     return Ok(());
                 },
                 Ok(_) => {
-                    debug!("Key {} rejected by server", key_comment);
+                    debug!("Key {} rejected by server", i + 1);
                 },
-                Err(e) => {
-                    debug!("Authentication error with key {}: {}", key_comment, e);
+                Err(_) => {
+                    debug!("Authentication error with key {}", i + 1);
                 },
             }
         }
@@ -707,6 +861,27 @@ impl SshConnection {
         Err(ConnectionError::Authentication(
             "SSH Agent authentication failed: no key accepted by server".into(),
         ))
+    }
+
+    /// Open a separate subsystem channel on the existing authenticated transport.
+    pub async fn open_sftp(&self) -> crate::SftpResult<crate::SftpClient> {
+        let session = self
+            .inner
+            .lock()
+            .session
+            .clone()
+            .ok_or(crate::SftpError::NotConnected)?;
+        let sftp = crate::SftpClient::from_ssh_session(&session).await?;
+        if !self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &session))
+        {
+            return Err(crate::SftpError::NotConnected);
+        }
+        Ok(sftp)
     }
 
     /// 获取配置
@@ -718,43 +893,31 @@ impl SshConnection {
 #[async_trait]
 impl TerminalConnection for SshConnection {
     async fn write(&self, bytes: &[u8]) -> Result<(), ConnectionError> {
-        // 取出 channel，释放锁
-        let channel = {
-            let mut inner = self.inner.lock();
-            inner.channel.take().ok_or(ConnectionError::NotConnected)?
-        };
-
-        // 发送数据到通道
-        let result = channel.data(bytes).await;
-
-        // 放回 channel
-        {
-            let mut inner = self.inner.lock();
-            inner.channel = Some(channel);
-        }
-
-        result.map_err(|e| ConnectionError::Io(e.to_string()))?;
+        let channel = self
+            .inner
+            .lock()
+            .channel
+            .clone()
+            .ok_or(ConnectionError::NotConnected)?;
+        channel
+            .data(bytes)
+            .await
+            .map_err(|e| ConnectionError::Io(e.to_string()))?;
         Ok(())
     }
 
     async fn resize(&self, rows: u16, cols: u16) -> Result<(), ConnectionError> {
-        // 取出 channel，释放锁
-        let channel = {
-            let mut inner = self.inner.lock();
-            inner.channel.take().ok_or(ConnectionError::NotConnected)?
-        };
-
-        // 发送窗口大小变更
-        let result = channel.window_change(cols as u32, rows as u32, 0, 0).await;
-
-        // 放回 channel 并更新终端尺寸
-        {
-            let mut inner = self.inner.lock();
-            inner.channel = Some(channel);
-            inner.terminal_size = (cols, rows);
-        }
-
-        result.map_err(|e| ConnectionError::Io(e.to_string()))?;
+        let channel = self
+            .inner
+            .lock()
+            .channel
+            .clone()
+            .ok_or(ConnectionError::NotConnected)?;
+        channel
+            .window_change(cols as u32, rows as u32, 0, 0)
+            .await
+            .map_err(|e| ConnectionError::Io(e.to_string()))?;
+        self.inner.lock().terminal_size = (cols, rows);
         debug!("Terminal resized to {}x{}", cols, rows);
 
         Ok(())
@@ -763,10 +926,30 @@ impl TerminalConnection for SshConnection {
     fn receive_stream(&self) -> BoxStream<'static, Result<Vec<u8>, ConnectionError>> {
         let mut inner = self.inner.lock();
 
-        if let Some(receiver) = inner.data_receiver.take() {
-            // 将receiver 转换为 Stream
-            let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(receiver);
-            Box::pin(stream.map(Ok))
+        if let (Some(receiver), Some(writer)) = (inner.data_receiver.take(), inner.channel.as_ref())
+        {
+            // An older stream may finish after this connection has been reopened.
+            let owner = Arc::downgrade(writer);
+            let state = Arc::downgrade(&self.inner);
+            let connected = self.connected.clone();
+            let finish = futures::stream::poll_fn(move |_| {
+                if let Some(state) = state.upgrade() {
+                    let mut state = state.lock();
+                    if state
+                        .channel
+                        .as_ref()
+                        .is_some_and(|ch| owner.ptr_eq(&Arc::downgrade(ch)))
+                    {
+                        connected.store(false, std::sync::atomic::Ordering::SeqCst);
+                        state.connected_at = None;
+                        state.channel = None;
+                        state.session = None;
+                        Self::stop_keepalive(&mut state);
+                    }
+                }
+                std::task::Poll::Ready(None)
+            });
+            Box::pin(receiver.chain(finish))
         } else {
             // 已经被取走了，返回空流
             warn!("receive_stream() called multiple times, returning empty stream");
@@ -777,44 +960,39 @@ impl TerminalConnection for SshConnection {
     async fn close(&self) -> Result<(), ConnectionError> {
         info!("Closing SSH connection...");
 
-        // 先停止心跳
-        self.stop_keepalive();
-
         // 取出 channel 和 session，释放锁
         let (channel, session) = {
             let mut inner = self.inner.lock();
+            if let Some(cancel) = inner.pending.take() {
+                cancel.cancel();
+            }
+            Self::stop_keepalive(&mut inner);
+            inner.data_receiver = None;
+            inner.connected_at = None;
+            self.connected
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             (inner.channel.take(), inner.session.take())
         };
 
         // 发送 EOF
-        if let Some(channel) = channel {
-            if let Err(e) = channel.eof().await {
-                warn!("Failed to send EOF: {}", e);
-            }
+        if let Some(channel) = channel
+            && let Err(e) = channel.eof().await
+        {
+            warn!("Failed to send EOF: {}", e);
         }
 
         // 断开连接
-        if let Some(session) = session {
-            if let Err(e) = session
+        if let Some(session) = session
+            && let Err(e) = session
                 .disconnect(
                     russh::Disconnect::ByApplication,
                     "User requested disconnect",
                     "",
                 )
                 .await
-            {
-                warn!("Failed to disconnect: {}", e);
-            }
-        }
-
-        // 清理剩余状态
         {
-            let mut inner = self.inner.lock();
-            inner.data_receiver = None;
+            warn!("Failed to disconnect: {}", e);
         }
-
-        self.connected
-            .store(false, std::sync::atomic::Ordering::SeqCst);
 
         info!("SSH connection closed");
         Ok(())

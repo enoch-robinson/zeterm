@@ -6,7 +6,8 @@
 //!
 //! - `database` - 数据库连接管理
 //! - `repository` - 数据仓库接口和实现
-//! - `secret` - 敏感信息存储（待实现）
+//! - `secret` - 凭据后端
+//! - `vault` - 本地加密凭据快照
 //!
 //! # 示例
 //!
@@ -29,6 +30,7 @@
 pub mod database;
 pub mod repository;
 pub mod secret;
+pub mod vault;
 
 // 导出常用类型
 pub use database::Database;
@@ -39,12 +41,9 @@ pub use repository::{
 };
 pub use secret::{
     KeyringSecretStore, MemorySecretStore, PasswordResolver, SecretHelper, SecretKeyGenerator,
-    SecretKeyType, SecretStore, SqliteSecretStore, default_password_resolver,
-    default_secret_helper, default_secret_store,
+    SecretKeyType, SecretStore, default_password_resolver, default_secret_helper,
+    default_secret_store,
 };
-
-#[cfg(target_os = "windows")]
-pub use secret::default_secret_helper_windows;
 
 #[cfg(test)]
 mod tests {

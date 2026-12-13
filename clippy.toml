@@ -14,7 +14,7 @@ too-many-lines-threshold = 200
 type-complexity-threshold = 300
 
 # 允许的通配符导入
-allowed-wildcard-imports = ["gpui::*", "gpui::prelude::*"]
+allowed-wildcard-imports = ["nsh_core::prelude::*"]
 
 # 文档注释中允许的私有项
 missing-docs-in-crate-items = false

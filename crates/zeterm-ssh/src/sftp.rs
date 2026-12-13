@@ -8,7 +8,7 @@
 //! - 文件上传/下载
 //! - 文件/目录创建、删除、重命名
 //! - 传输进度回调
-//! - 传输队列管理
+//! - 排他创建、取消和 SHA-256 回读核验
 //!
 //! # 示例
 //!
@@ -16,16 +16,19 @@
 //! use zeterm_ssh::{SshConnection, SftpClient};
 //!
 //! // 从已连接的 SSH 会话创建 SFTP 客户端
-//! let sftp = SftpClient::from_ssh_session(&ssh_session).await?;
+//! let sftp = ssh.open_sftp().await?;
 //!
 //! // 列出目录
 //! let entries = sftp.list_dir("/home/user").await?;
 //!
 //! // 下载文件
-//! sftp.download_file("/remote/file.txt", "/local/file.txt", |progress| {
-//!     println!("Progress: {}%", progress.percentage());
-//! }).await?;
+//! let stop = tokio_util::sync::CancellationToken::new();
+//! sftp.download_new("/remote/file.txt", std::path::Path::new("/local/file.txt"),
+//!     &stop, |_progress| async {}).await?;
 //! ```
+
+mod copy;
+pub use copy::CopyProgress;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,10 +39,9 @@ use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
 use thiserror::Error;
-use tokio::fs::File as TokioFile;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::handler::SshHandler;
 
@@ -90,6 +92,14 @@ pub enum SftpError {
     #[error("Transfer cancelled")]
     Cancelled,
 
+    /// 大小或内容与发送的数据不符
+    #[error("File integrity check failed")]
+    Integrity,
+
+    /// 目标已写入，但无法回读核验
+    #[error("Cannot verify destination")]
+    Unverified,
+
     /// 传输超时
     #[error("Transfer timeout")]
     Timeout,
@@ -105,6 +115,14 @@ pub enum SftpError {
 
 impl From<russh_sftp::client::error::Error> for SftpError {
     fn from(err: russh_sftp::client::error::Error) -> Self {
+        use russh_sftp::{client::error::Error, protocol::StatusCode};
+        if let Error::Status(status) = &err {
+            match status.status_code {
+                StatusCode::PermissionDenied => return Self::PermissionDenied(err.to_string()),
+                StatusCode::NoSuchFile => return Self::FileNotFound(err.to_string()),
+                _ => {},
+            }
+        }
         let msg = err.to_string();
         if msg.contains("No such file") {
             SftpError::FileNotFound(msg)
@@ -144,6 +162,8 @@ pub enum EntryType {
     Symlink,
     /// 其他类型
     Other,
+    /// READDIR did not report the type bits.
+    Unknown,
 }
 
 impl EntryType {
@@ -153,7 +173,7 @@ impl EntryType {
             EntryType::File => "📄",
             EntryType::Directory => "📁",
             EntryType::Symlink => "🔗",
-            EntryType::Other => "❓",
+            EntryType::Other | EntryType::Unknown => "❓",
         }
     }
 
@@ -207,31 +227,28 @@ impl FilePermissions {
         self.mode & 0o100 != 0
     }
 
-    /// 转换为 Unix 权限字符串 (如 "rwxr-xr-x")
+    /// 包含 setuid、setgid 和 sticky；大写表示未设置对应执行位。
     pub fn to_string_unix(&self) -> String {
         let mut s = String::with_capacity(9);
-
-        // Owner
-        s.push(if self.mode & 0o400 != 0 { 'r' } else { '-' });
-        s.push(if self.mode & 0o200 != 0 { 'w' } else { '-' });
-        s.push(if self.mode & 0o100 != 0 { 'x' } else { '-' });
-
-        // Group
-        s.push(if self.mode & 0o040 != 0 { 'r' } else { '-' });
-        s.push(if self.mode & 0o020 != 0 { 'w' } else { '-' });
-        s.push(if self.mode & 0o010 != 0 { 'x' } else { '-' });
-
-        // Other
-        s.push(if self.mode & 0o004 != 0 { 'r' } else { '-' });
-        s.push(if self.mode & 0o002 != 0 { 'w' } else { '-' });
-        s.push(if self.mode & 0o001 != 0 { 'x' } else { '-' });
-
+        for (shift, special) in [(6, 's'), (3, 's'), (0, 't')] {
+            let bits = self.mode >> shift;
+            s.push(if bits & 4 != 0 { 'r' } else { '-' });
+            s.push(if bits & 2 != 0 { 'w' } else { '-' });
+            s.push(
+                match (bits & 1 != 0, self.mode & (1 << (9 + shift / 3)) != 0) {
+                    (true, true) => special,
+                    (false, true) => special.to_ascii_uppercase(),
+                    (true, false) => 'x',
+                    (false, false) => '-',
+                },
+            );
+        }
         s
     }
 
     /// 转换为八进制字符串 (如 "755")
     pub fn to_string_octal(&self) -> String {
-        format!("{:03o}", self.mode & 0o777)
+        format!("{:03o}", self.mode & 0o7777)
     }
 }
 
@@ -247,6 +264,21 @@ impl std::fmt::Display for FilePermissions {
     }
 }
 
+fn entry_type(attrs: &FileAttributes) -> Option<FileType> {
+    (attrs.permissions? & 0o170000 != 0).then(|| attrs.file_type())
+}
+
+fn sorted_entries(mut entries: Vec<DirEntry>) -> SftpResult<Vec<DirEntry>> {
+    // Type sorting can separate equal names. Reject ambiguous identities first.
+    let mut names = std::collections::HashSet::with_capacity(entries.len());
+    if entries.iter().any(|e| !names.insert(e.name.as_str())) {
+        return Err(SftpError::InvalidPath("Duplicate directory entry".into()));
+    }
+    drop(names);
+    entries.sort_by_cached_key(|e| (!e.is_dir(), e.name.to_lowercase(), e.name.clone()));
+    Ok(entries)
+}
+
 /// 目录条目
 #[derive(Debug, Clone)]
 pub struct DirEntry {
@@ -256,8 +288,8 @@ pub struct DirEntry {
     pub path: String,
     /// 文件类型
     pub entry_type: EntryType,
-    /// 文件大小（字节）
-    pub size: u64,
+    /// 文件大小（字节）；服务端可能省略此属性。
+    pub size: Option<u64>,
     /// 修改时间
     pub modified: Option<SystemTime>,
     /// 访问时间
@@ -271,13 +303,23 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
+    fn at(path: &str, attrs: &FileAttributes) -> Self {
+        // SFTP uses '/' even when the client is running on Windows.
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut entry = Self::from_attrs(name.into(), parent, attrs, entry_type(attrs));
+        if path == "/" {
+            entry.name = "/".into();
+        }
+        entry
+    }
+
     /// 创建新的目录条目
     pub fn new(name: impl Into<String>, path: impl Into<String>, entry_type: EntryType) -> Self {
         Self {
             name: name.into(),
             path: path.into(),
             entry_type,
-            size: 0,
+            size: None,
             modified: None,
             accessed: None,
             permissions: None,
@@ -288,7 +330,7 @@ impl DirEntry {
 
     /// 设置大小
     pub fn with_size(mut self, size: u64) -> Self {
-        self.size = size;
+        self.size = Some(size);
         self
     }
 
@@ -317,7 +359,7 @@ impl DirEntry {
             format!("{}/{}", parent_path, name)
         };
 
-        let entry_type = file_type.map(EntryType::from).unwrap_or(EntryType::Other);
+        let entry_type = file_type.map(EntryType::from).unwrap_or(EntryType::Unknown);
 
         let modified = attrs
             .mtime
@@ -325,13 +367,13 @@ impl DirEntry {
         let accessed = attrs
             .atime
             .map(|t| UNIX_EPOCH + Duration::from_secs(t as u64));
-        let permissions = attrs.permissions.map(|p| FilePermissions::new(p));
+        let permissions = attrs.permissions.map(FilePermissions::new);
 
         Self {
             name,
             path,
             entry_type,
-            size: attrs.size.unwrap_or(0),
+            size: attrs.size,
             modified,
             accessed,
             permissions,
@@ -366,13 +408,15 @@ impl DirEntry {
 
     /// 格式化文件大小
     pub fn formatted_size(&self) -> String {
-        format_file_size(self.size)
+        self.size
+            .map(format_file_size)
+            .unwrap_or_else(|| "—".into())
     }
 
     /// 格式化修改时间
     pub fn formatted_modified(&self) -> String {
         self.modified
-            .map(|t| format_time(t))
+            .map(format_time)
             .unwrap_or_else(|| "-".to_string())
     }
 }
@@ -439,7 +483,7 @@ impl TransferProgress {
         total: u64,
     ) -> Self {
         Self {
-            direction: direction,
+            direction,
             source_path: source.into(),
             dest_path: dest.into(),
             total_bytes: total,
@@ -504,9 +548,6 @@ impl TransferProgress {
         )
     }
 }
-
-/// 传输进度回调
-pub type ProgressCallback = Arc<dyn Fn(&TransferProgress) + Send + Sync>;
 
 // ============================================================================
 // 传输任务
@@ -685,7 +726,7 @@ impl SftpClient {
         info!("Creating SFTP session...");
 
         // 打开 SFTP 子系统通道
-        let channel = ssh_handle
+        let mut channel = ssh_handle
             .channel_open_session()
             .await
             .map_err(|e| SftpError::Connection(format!("Failed to open channel: {}", e)))?;
@@ -695,6 +736,17 @@ impl SftpClient {
             SftpError::Connection(format!("Failed to request SFTP subsystem: {}", e))
         })?;
 
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Success) => break,
+                Some(
+                    russh::ChannelMsg::Failure | russh::ChannelMsg::Close | russh::ChannelMsg::Eof,
+                )
+                | None => return Err(SftpError::Connection("SFTP subsystem unavailable".into())),
+                _ => {},
+            }
+        }
+
         // 创建 SFTP 会话
         let sftp = SftpSession::new(channel.into_stream())
             .await
@@ -702,17 +754,31 @@ impl SftpClient {
 
         info!("SFTP session established");
 
-        Ok(Self {
+        Ok(Self::from_session(sftp, config))
+    }
+
+    fn from_session(sftp: SftpSession, config: SftpConfig) -> Self {
+        Self {
             session: Arc::new(Mutex::new(sftp)),
             config,
             cwd: Arc::new(Mutex::new("/".to_string())),
             next_task_id: Arc::new(AtomicU64::new(1)),
-        })
+        }
     }
 
     /// 获取配置
     pub fn config(&self) -> &SftpConfig {
         &self.config
+    }
+
+    /// Resolve path components using the same rules as other SFTP operations.
+    pub async fn absolute_path(&self, path: &str) -> String {
+        self.normalize_path(path, &self.cwd().await)
+    }
+
+    /// Resolve "." on the server before applying local path normalization.
+    pub async fn home_directory(&self) -> SftpResult<String> {
+        Ok(self.session.lock().await.canonicalize(".").await?)
     }
 
     /// 获取当前工作目录
@@ -795,17 +861,14 @@ impl SftpClient {
     ///
     /// 目录条目列表
     pub async fn list_dir(&self, path: &str) -> SftpResult<Vec<DirEntry>> {
-        let cwd = self.cwd().await;
-        let full_path = self.normalize_path(path, &cwd);
-
-        debug!("Listing directory: {}", full_path);
+        let full_path = self.absolute_path(path).await;
 
         let session = self.session.lock().await;
         let mut entries = Vec::new();
 
-        let mut read_dir = session.read_dir(&full_path).await?;
+        let read_dir = session.read_dir(&full_path).await?;
 
-        while let Some(entry) = read_dir.next() {
+        for entry in read_dir {
             let name = entry.file_name();
 
             // 跳过 . 和 ..
@@ -813,55 +876,49 @@ impl SftpClient {
                 continue;
             }
 
-            let file_type = Some(entry.file_type());
-            let dir_entry = DirEntry::from_attrs(name, &full_path, &entry.metadata(), file_type);
+            if name.is_empty() || name.contains(['/', '\0']) {
+                return Err(SftpError::InvalidPath("Invalid directory entry".into()));
+            }
+            let attrs = entry.metadata();
+            let dir_entry = DirEntry::from_attrs(name, &full_path, &attrs, entry_type(&attrs));
             entries.push(dir_entry);
         }
 
-        // 排序：目录在前，然后按名称排序
-        entries.sort_by(|a, b| match (a.is_dir(), b.is_dir()) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        });
-
-        debug!("Found {} entries in {}", entries.len(), full_path);
-        Ok(entries)
+        // Keep the terminal's async I/O responsive when sorting large directories.
+        drop(session);
+        tokio::task::spawn_blocking(move || sorted_entries(entries))
+            .await
+            .map_err(|_| SftpError::Other("Directory sort interrupted".into()))?
     }
 
-    /// 获取文件/目录属性
+    /// 获取文件/目录属性，跟随符号链接。
     pub async fn stat(&self, path: &str) -> SftpResult<DirEntry> {
-        let cwd = self.cwd().await;
-        let full_path = self.normalize_path(path, &cwd);
+        let path = self.absolute_path(path).await;
+        let attrs = self.session.lock().await.metadata(&path).await?;
+        Ok(DirEntry::at(&path, &attrs))
+    }
 
-        let session = self.session.lock().await;
-        let metadata = session.metadata(&full_path).await?;
+    /// Read the named object itself, even for a dangling symbolic link.
+    pub async fn lstat(&self, path: &str) -> SftpResult<DirEntry> {
+        let path = self.absolute_path(path).await;
+        let attrs = self.session.lock().await.symlink_metadata(&path).await?;
+        Ok(DirEntry::at(&path, &attrs))
+    }
 
-        let name = Path::new(&full_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "/".to_string());
-
-        let parent = Path::new(&full_path)
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "/".to_string());
-
-        // Determine file type from metadata permissions (if available)
-        let file_type = metadata.permissions.map(|p| {
-            let mode = p & 0o170000;
-            if mode == 0o040000 {
-                FileType::Dir
-            } else if mode == 0o120000 {
-                FileType::Symlink
-            } else if mode == 0o100000 {
-                FileType::File
-            } else {
-                FileType::Other
-            }
-        });
-
-        Ok(DirEntry::from_attrs(name, &parent, &metadata, file_type))
+    /// 在服务端排他创建空文件，等待 CLOSE 确认。禁止先查后覆盖。
+    pub async fn create_new_file(&self, path: &str) -> SftpResult<()> {
+        let path = self.absolute_path(path).await;
+        let mut file = self
+            .session
+            .lock()
+            .await
+            .open_with_flags(
+                path,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            )
+            .await?;
+        file.shutdown().await?;
+        Ok(())
     }
 
     /// 创建目录
@@ -869,12 +926,9 @@ impl SftpClient {
         let cwd = self.cwd().await;
         let full_path = self.normalize_path(path, &cwd);
 
-        debug!("Creating directory: {}", full_path);
-
         let session = self.session.lock().await;
         session.create_dir(&full_path).await?;
 
-        info!("Directory created: {}", full_path);
         Ok(())
     }
 
@@ -1010,429 +1064,13 @@ impl SftpClient {
         let cwd = self.cwd().await;
         let full_path = self.normalize_path(path, &cwd);
 
-        debug!("Setting permissions: {} -> {:o}", full_path, mode);
-
         let session = self.session.lock().await;
-        let mut attrs = FileAttributes::default();
-        attrs.permissions = Some(mode);
+        let attrs = FileAttributes {
+            // Default includes a zero file length, owner and timestamps.
+            permissions: Some(mode & 0o7777),
+            ..FileAttributes::empty()
+        };
         session.set_metadata(&full_path, attrs).await?;
-
-        info!("Permissions set: {} -> {:o}", full_path, mode);
-        Ok(())
-    }
-
-    // ========================================================================
-    // 文件传输
-    // ========================================================================
-
-    /// 下载文件
-    ///
-    /// # Arguments
-    ///
-    /// * `remote_path` - 远程文件路径
-    /// * `local_path` - 本地文件路径
-    /// * `progress_callback` - 可选的进度回调
-    ///
-    /// # Returns
-    ///
-    /// 传输任务信息
-    pub async fn download_file(
-        &self,
-        remote_path: &str,
-        local_path: impl AsRef<Path>,
-        progress_callback: Option<ProgressCallback>,
-    ) -> SftpResult<TransferProgress> {
-        let cwd = self.cwd().await;
-        let remote_full = self.normalize_path(remote_path, &cwd);
-        let local_path = local_path.as_ref();
-
-        info!("Downloading: {} -> {}", remote_full, local_path.display());
-
-        // 获取远程文件大小
-        let stat = self.stat(&remote_full).await?;
-        if stat.is_dir() {
-            return Err(SftpError::InvalidPath(format!(
-                "{} is a directory, not a file",
-                remote_full
-            )));
-        }
-        let total_size = stat.size;
-
-        // 创建进度信息
-        let mut progress = TransferProgress::new(
-            TransferDirection::Download,
-            remote_full.clone(),
-            local_path.to_string_lossy().to_string(),
-            total_size,
-        );
-        progress.state = TransferState::InProgress;
-        progress.started_at = Some(SystemTime::now());
-
-        // 打开远程文件
-        let session = self.session.lock().await;
-        let mut remote_file = session
-            .open_with_flags(&remote_full, OpenFlags::READ)
-            .await?;
-
-        // 创建本地文件
-        let mut local_file = TokioFile::create(local_path).await?;
-
-        // 传输数据
-        let buffer_size = self.config.buffer_size;
-        let mut buffer = vec![0u8; buffer_size];
-        let mut transferred: u64 = 0;
-        let start_time = std::time::Instant::now();
-
-        loop {
-            let n = remote_file.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-
-            local_file.write_all(&buffer[..n]).await?;
-            transferred += n as u64;
-
-            // 更新进度
-            let elapsed = start_time.elapsed().as_secs_f64();
-            progress.transferred_bytes = transferred;
-            progress.speed_bps = if elapsed > 0.0 {
-                (transferred as f64 / elapsed) as u64
-            } else {
-                0
-            };
-
-            // 调用进度回调
-            if let Some(ref callback) = progress_callback {
-                callback(&progress);
-            }
-        }
-
-        // 确保数据写入磁盘
-        local_file.flush().await?;
-
-        progress.state = TransferState::Completed;
-        info!(
-            "Download completed: {} ({} bytes)",
-            local_path.display(),
-            transferred
-        );
-
-        // 最终回调
-        if let Some(ref callback) = progress_callback {
-            callback(&progress);
-        }
-
-        Ok(progress)
-    }
-
-    /// 上传文件
-    ///
-    /// # Arguments
-    ///
-    /// * `local_path` - 本地文件路径
-    /// * `remote_path` - 远程文件路径
-    /// * `progress_callback` - 可选的进度回调
-    ///
-    /// # Returns
-    ///
-    /// 传输任务信息
-    pub async fn upload_file(
-        &self,
-        local_path: impl AsRef<Path>,
-        remote_path: &str,
-        progress_callback: Option<ProgressCallback>,
-    ) -> SftpResult<TransferProgress> {
-        let cwd = self.cwd().await;
-        let remote_full = self.normalize_path(remote_path, &cwd);
-        let local_path = local_path.as_ref();
-
-        info!("Uploading: {} -> {}", local_path.display(), remote_full);
-
-        // 获取本地文件大小
-        let metadata = tokio::fs::metadata(local_path).await?;
-        if metadata.is_dir() {
-            return Err(SftpError::InvalidPath(format!(
-                "{} is a directory, not a file",
-                local_path.display()
-            )));
-        }
-        let total_size = metadata.len();
-
-        // 创建进度信息
-        let mut progress = TransferProgress::new(
-            TransferDirection::Upload,
-            local_path.to_string_lossy().to_string(),
-            remote_full.clone(),
-            total_size,
-        );
-        progress.state = TransferState::InProgress;
-        progress.started_at = Some(SystemTime::now());
-
-        // 打开本地文件
-        let mut local_file = TokioFile::open(local_path).await?;
-
-        // 创建远程文件
-        let session = self.session.lock().await;
-        let mut remote_file = session
-            .open_with_flags(
-                &remote_full,
-                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
-            )
-            .await?;
-
-        // 传输数据
-        let buffer_size = self.config.buffer_size;
-        let mut buffer = vec![0u8; buffer_size];
-        let mut transferred: u64 = 0;
-        let start_time = std::time::Instant::now();
-
-        loop {
-            let n = local_file.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-
-            remote_file.write_all(&buffer[..n]).await?;
-            transferred += n as u64;
-
-            // 更新进度
-            let elapsed = start_time.elapsed().as_secs_f64();
-            progress.transferred_bytes = transferred;
-            progress.speed_bps = if elapsed > 0.0 {
-                (transferred as f64 / elapsed) as u64
-            } else {
-                0
-            };
-
-            // 调用进度回调
-            if let Some(ref callback) = progress_callback {
-                callback(&progress);
-            }
-        }
-
-        // 确保数据写入
-        remote_file.flush().await?;
-
-        progress.state = TransferState::Completed;
-        info!("Upload completed: {} ({} bytes)", remote_full, transferred);
-
-        // 最终回调
-        if let Some(ref callback) = progress_callback {
-            callback(&progress);
-        }
-
-        Ok(progress)
-    }
-
-    /// 下载文件（支持取消）
-    pub async fn download_file_cancellable(
-        &self,
-        remote_path: &str,
-        local_path: impl AsRef<Path>,
-        cancel_flag: Arc<AtomicBool>,
-        progress_callback: Option<ProgressCallback>,
-    ) -> SftpResult<TransferProgress> {
-        let cwd = self.cwd().await;
-        let remote_full = self.normalize_path(remote_path, &cwd);
-        let local_path = local_path.as_ref();
-
-        // 获取远程文件大小
-        let stat = self.stat(&remote_full).await?;
-        if stat.is_dir() {
-            return Err(SftpError::InvalidPath(format!(
-                "{} is a directory",
-                remote_full
-            )));
-        }
-        let total_size = stat.size;
-
-        let mut progress = TransferProgress::new(
-            TransferDirection::Download,
-            remote_full.clone(),
-            local_path.to_string_lossy().to_string(),
-            total_size,
-        );
-        progress.state = TransferState::InProgress;
-        progress.started_at = Some(SystemTime::now());
-
-        let session = self.session.lock().await;
-        let mut remote_file = session
-            .open_with_flags(&remote_full, OpenFlags::READ)
-            .await?;
-
-        let mut local_file = TokioFile::create(local_path).await?;
-
-        let buffer_size = self.config.buffer_size;
-        let mut buffer = vec![0u8; buffer_size];
-        let mut transferred: u64 = 0;
-        let start_time = std::time::Instant::now();
-
-        loop {
-            // 检查取消标志
-            if cancel_flag.load(Ordering::SeqCst) {
-                progress.state = TransferState::Cancelled;
-                warn!("Download cancelled: {}", remote_full);
-                // 删除不完整的本地文件
-                drop(local_file);
-                let _ = tokio::fs::remove_file(local_path).await;
-                return Err(SftpError::Cancelled);
-            }
-
-            let n = remote_file.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-
-            local_file.write_all(&buffer[..n]).await?;
-            transferred += n as u64;
-
-            let elapsed = start_time.elapsed().as_secs_f64();
-            progress.transferred_bytes = transferred;
-            progress.speed_bps = if elapsed > 0.0 {
-                (transferred as f64 / elapsed) as u64
-            } else {
-                0
-            };
-
-            if let Some(ref callback) = progress_callback {
-                callback(&progress);
-            }
-        }
-
-        local_file.flush().await?;
-        progress.state = TransferState::Completed;
-
-        if let Some(ref callback) = progress_callback {
-            callback(&progress);
-        }
-
-        Ok(progress)
-    }
-
-    /// 上传文件（支持取消）
-    pub async fn upload_file_cancellable(
-        &self,
-        local_path: impl AsRef<Path>,
-        remote_path: &str,
-        cancel_flag: Arc<AtomicBool>,
-        progress_callback: Option<ProgressCallback>,
-    ) -> SftpResult<TransferProgress> {
-        let cwd = self.cwd().await;
-        let remote_full = self.normalize_path(remote_path, &cwd);
-        let local_path = local_path.as_ref();
-
-        let metadata = tokio::fs::metadata(local_path).await?;
-        if metadata.is_dir() {
-            return Err(SftpError::InvalidPath(format!(
-                "{} is a directory",
-                local_path.display()
-            )));
-        }
-        let total_size = metadata.len();
-
-        let mut progress = TransferProgress::new(
-            TransferDirection::Upload,
-            local_path.to_string_lossy().to_string(),
-            remote_full.clone(),
-            total_size,
-        );
-        progress.state = TransferState::InProgress;
-        progress.started_at = Some(SystemTime::now());
-
-        let mut local_file = TokioFile::open(local_path).await?;
-
-        let session = self.session.lock().await;
-        let mut remote_file = session
-            .open_with_flags(
-                &remote_full,
-                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
-            )
-            .await?;
-
-        let buffer_size = self.config.buffer_size;
-        let mut buffer = vec![0u8; buffer_size];
-        let mut transferred: u64 = 0;
-        let start_time = std::time::Instant::now();
-
-        loop {
-            // 检查取消标志
-            if cancel_flag.load(Ordering::SeqCst) {
-                progress.state = TransferState::Cancelled;
-                warn!("Upload cancelled: {}", local_path.display());
-                // 删除不完整的远程文件
-                drop(remote_file);
-                let _ = session.remove_file(&remote_full).await;
-                return Err(SftpError::Cancelled);
-            }
-
-            let n = local_file.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-
-            remote_file.write_all(&buffer[..n]).await?;
-            transferred += n as u64;
-
-            let elapsed = start_time.elapsed().as_secs_f64();
-            progress.transferred_bytes = transferred;
-            progress.speed_bps = if elapsed > 0.0 {
-                (transferred as f64 / elapsed) as u64
-            } else {
-                0
-            };
-
-            if let Some(ref callback) = progress_callback {
-                callback(&progress);
-            }
-        }
-
-        remote_file.flush().await?;
-        progress.state = TransferState::Completed;
-
-        if let Some(ref callback) = progress_callback {
-            callback(&progress);
-        }
-
-        Ok(progress)
-    }
-
-    /// 读取远程文件内容（小文件）
-    pub async fn read_file(&self, path: &str) -> SftpResult<Vec<u8>> {
-        let cwd = self.cwd().await;
-        let full_path = self.normalize_path(path, &cwd);
-
-        let session = self.session.lock().await;
-        let mut file = session.open_with_flags(&full_path, OpenFlags::READ).await?;
-
-        let mut content = Vec::new();
-        let mut buffer = vec![0u8; self.config.buffer_size];
-
-        loop {
-            let n = file.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-            content.extend_from_slice(&buffer[..n]);
-        }
-
-        Ok(content)
-    }
-
-    /// 写入远程文件内容（小文件）
-    pub async fn write_file(&self, path: &str, content: &[u8]) -> SftpResult<()> {
-        let cwd = self.cwd().await;
-        let full_path = self.normalize_path(path, &cwd);
-
-        let session = self.session.lock().await;
-        let mut file = session
-            .open_with_flags(
-                &full_path,
-                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
-            )
-            .await?;
-
-        file.write_all(content).await?;
-        file.flush().await?;
 
         Ok(())
     }
@@ -1462,27 +1100,19 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// 格式化时间
+/// Use the same time basis for local and remote listings, including pre-epoch files.
 pub fn format_time(time: SystemTime) -> String {
-    let duration = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
-    let secs = duration.as_secs();
-
-    // 简单的时间格式化（实际应用中应使用 chrono）
-    let days = secs / 86400;
-    let years = days / 365;
-    let year = 1970 + years;
-    let remaining_days = days % 365;
-    let month = remaining_days / 30 + 1;
-    let day = remaining_days % 30 + 1;
-
-    let day_secs = secs % 86400;
-    let hour = day_secs / 3600;
-    let minute = (day_secs % 3600) / 60;
-
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        year, month, day, hour, minute
-    )
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i128::from(d.as_secs()),
+        Err(e) => {
+            -i128::from(e.duration().as_secs()) - i128::from(e.duration().subsec_nanos() != 0)
+        },
+    };
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "—".into())
 }
 
 /// 格式化持续时间
@@ -1507,6 +1137,73 @@ pub fn format_duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_listing_cannot_alias_a_folder_and_file() {
+        let entries = vec![
+            DirEntry::new("a", "/a", EntryType::Directory),
+            DirEntry::new("b", "/b", EntryType::Directory),
+            DirEntry::new("a", "/a", EntryType::File),
+        ];
+        assert!(matches!(
+            sorted_entries(entries),
+            Err(SftpError::InvalidPath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_sends_only_permissions_over_sftp() {
+        use russh_sftp::protocol::{Status, StatusCode};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        struct Endpoint(std::fs::File);
+        impl russh_sftp::server::Handler for Endpoint {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+
+            async fn setstat(
+                &mut self,
+                id: u32,
+                path: String,
+                attrs: FileAttributes,
+            ) -> Result<Status, StatusCode> {
+                assert_eq!(path, "/sample");
+                if let Some(size) = attrs.size {
+                    self.0.set_len(size).unwrap();
+                }
+                assert!(attrs.uid.is_none() && attrs.gid.is_none());
+                assert!(attrs.atime.is_none() && attrs.mtime.is_none());
+                self.0
+                    .set_permissions(std::fs::Permissions::from_mode(attrs.permissions.unwrap()))
+                    .unwrap();
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let data = b"kept intact";
+        std::fs::write(file.path(), data).unwrap();
+        let before = file.as_file().metadata().unwrap();
+        let (local, peer) = tokio::io::duplex(4096);
+        russh_sftp::server::run(peer, Endpoint(file.reopen().unwrap())).await;
+        let client = SftpClient::from_session(
+            SftpSession::new(local).await.unwrap(),
+            SftpConfig::default(),
+        );
+        client.chmod("/sample", 0o640).await.unwrap();
+        let after = file.as_file().metadata().unwrap();
+        assert_eq!(after.mode() & 0o7777, 0o640);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(std::fs::read(file.path()).unwrap(), data);
+    }
 
     #[test]
     fn test_entry_type_icon() {
@@ -1545,6 +1242,25 @@ mod tests {
     }
 
     #[test]
+    fn listing_metadata_distinguishes_omitted_size_special_modes_and_utc_dates() {
+        let attrs = FileAttributes {
+            permissions: Some(0o107754),
+            mtime: Some(1_709_164_800),
+            ..FileAttributes::empty()
+        };
+        let item = DirEntry::from_attrs("build".into(), "/", &attrs, Some(FileType::File));
+        let mode = item.permissions.unwrap();
+        assert_eq!(mode.to_string_unix(), "rwsr-sr-T");
+        assert_eq!(mode.to_string_octal(), "7754");
+        assert_eq!(item.size, None);
+        assert_eq!(item.formatted_modified(), "2024-02-29 00:00:00 UTC");
+        assert_eq!(
+            format_time(UNIX_EPOCH - Duration::from_millis(1)),
+            "1969-12-31 23:59:59 UTC"
+        );
+    }
+
+    #[test]
     fn test_file_permissions_checks() {
         let perms = FilePermissions::new(0o755);
         assert!(perms.owner_read());
@@ -1566,7 +1282,7 @@ mod tests {
         assert_eq!(entry.path, "/home/user/test.txt");
         assert!(entry.is_file());
         assert!(!entry.is_dir());
-        assert_eq!(entry.size, 1024);
+        assert_eq!(entry.size, Some(1024));
     }
 
     #[test]

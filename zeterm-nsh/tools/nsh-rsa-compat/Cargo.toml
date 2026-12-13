@@ -1,0 +1,17 @@
+[package]
+name = "rsa"
+version = "0.10.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["upstream/default"]
+# SHA-2 is unconditional in 0.10.0. QuickJS also imports Pkcs1v15Sign.
+sha2 = ["upstream/pkcs1v15"]
+std = ["upstream/std"]
+encoding = ["upstream/encoding"]
+pkcs1v15 = ["upstream/pkcs1v15"]
+
+[dependencies]
+# Exact release commit from rsa-0.10.0/.cargo_vcs_info.json.
+upstream = { package = "rsa", git = "https://github.com/RustCrypto/RSA", rev = "48270237f4cd9c75ed511f1079518369f2213892", default-features = false }

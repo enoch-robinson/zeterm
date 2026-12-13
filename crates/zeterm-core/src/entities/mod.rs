@@ -2,6 +2,7 @@
 //!
 //! 定义 Zeterm 的核心业务实体。
 
+pub mod catalog;
 mod host;
 
 use serde::{Deserialize, Serialize};

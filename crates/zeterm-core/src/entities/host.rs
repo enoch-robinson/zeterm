@@ -213,10 +213,10 @@ impl AuthConfig {
                 if !key_path.exists() {
                     bail!("私钥文件不存在: {:?}", key_path);
                 }
-                if let Some(passphrase) = passphrase_ref {
-                    if passphrase.trim().is_empty() {
-                        bail!("私钥密码引用不能为空");
-                    }
+                if let Some(passphrase) = passphrase_ref
+                    && passphrase.trim().is_empty()
+                {
+                    bail!("私钥密码引用不能为空");
                 }
                 Ok(())
             },

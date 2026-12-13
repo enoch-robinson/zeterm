@@ -82,7 +82,7 @@ impl AgentKeyInfo {
         let comment = comment.into();
         Self {
             key_type: key_type.into(),
-            fingerprint: format!("SHA256:{}", &comment.chars().take(16).collect::<String>()),
+            fingerprint: format!("SHA256:{}", comment.chars().take(16).collect::<String>()),
             comment,
         }
     }

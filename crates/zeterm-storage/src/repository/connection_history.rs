@@ -91,7 +91,7 @@ impl ConnectionStatus {
     }
 
     /// 从数据库字符串解析
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn from_db_str(s: &str) -> Option<Self> {
         match s {
             "success" => Some(ConnectionStatus::Success),
             "failed" => Some(ConnectionStatus::Failed),
@@ -561,7 +561,8 @@ impl ConnectionHistoryRepository for SqliteConnectionHistoryRepository {
 /// 从数据库行转换为连接历史记录
 fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> ConnectionHistoryRecord {
     let status_str: String = row.get("status");
-    let status = ConnectionStatus::from_str(&status_str).unwrap_or(ConnectionStatus::Disconnected);
+    let status =
+        ConnectionStatus::from_db_str(&status_str).unwrap_or(ConnectionStatus::Disconnected);
 
     ConnectionHistoryRecord {
         id: row.get("id"),
@@ -661,24 +662,24 @@ mod tests {
     }
 
     #[test]
-    fn test_connection_status_from_str() {
+    fn test_connection_status_from_db_str() {
         assert_eq!(
-            ConnectionStatus::from_str("success"),
+            ConnectionStatus::from_db_str("success"),
             Some(ConnectionStatus::Success)
         );
         assert_eq!(
-            ConnectionStatus::from_str("failed"),
+            ConnectionStatus::from_db_str("failed"),
             Some(ConnectionStatus::Failed)
         );
         assert_eq!(
-            ConnectionStatus::from_str("disconnected"),
+            ConnectionStatus::from_db_str("disconnected"),
             Some(ConnectionStatus::Disconnected)
         );
         assert_eq!(
-            ConnectionStatus::from_str("connecting"),
+            ConnectionStatus::from_db_str("connecting"),
             Some(ConnectionStatus::Connecting)
         );
-        assert_eq!(ConnectionStatus::from_str("invalid"), None);
+        assert_eq!(ConnectionStatus::from_db_str("invalid"), None);
     }
 
     #[test]
@@ -807,12 +808,14 @@ mod tests {
 
     #[test]
     fn test_current_timestamp() {
-        let ts1 = SqliteConnectionHistoryRepository::current_timestamp();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let ts2 = SqliteConnectionHistoryRepository::current_timestamp();
-
-        // Timestamp should be positive and increasing
-        assert!(ts1 > 0);
-        assert!(ts2 >= ts1);
+        let unix_seconds = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let before = unix_seconds();
+        let timestamp = SqliteConnectionHistoryRepository::current_timestamp();
+        assert!((before..=unix_seconds()).contains(&timestamp));
     }
 }

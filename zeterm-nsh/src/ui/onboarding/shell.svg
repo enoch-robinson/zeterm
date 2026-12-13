@@ -1,0 +1,8 @@
+<svg viewBox="0 0 400 156" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+  <g opacity=".35">
+    <path d="M12 105Q37 96 56 75T111 60M19 114Q46 102 66 81T111 69M35 119Q58 108 76 88T111 78M51 123Q72 111 87 95T111 87M74 123Q95 105 111 97M289 67Q313 46 337 68T392 77M289 76Q314 55 337 77T387 88M289 85Q314 64 337 86T376 99M289 94Q314 73 337 95T364 108M289 103Q314 82 337 104L347 113"/>
+    <path d="M42 39h10m-5-5v10m302-8h10m-5-5v10m-250 80h8m-4-4v8m174-4h8m-4-4v8"/>
+    <circle cx="87" cy="32" r="4"/><circle cx="311" cy="31" r="3"/>
+  </g>
+  <g stroke-width="2.5"><rect x="137" y="28" width="126" height="93" rx="13"/><path d="M137 50h126M150 39h1m7 0h1m7 0h1m-6 25 17 15-17 15m26 0h26"/></g>
+</svg>

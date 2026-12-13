@@ -238,20 +238,18 @@ impl ConfigWatcher {
         // 收集要监视的路径
         let mut paths_to_watch = Vec::new();
 
-        if self.config.watch_app_config {
-            if let Ok(path) = default_config_path() {
-                if path.exists() {
-                    paths_to_watch.push(path);
-                }
-            }
+        if self.config.watch_app_config
+            && let Ok(path) = default_config_path()
+            && path.exists()
+        {
+            paths_to_watch.push(path);
         }
 
-        if self.config.watch_hosts_config {
-            if let Ok(path) = default_hosts_path() {
-                if path.exists() {
-                    paths_to_watch.push(path);
-                }
-            }
+        if self.config.watch_hosts_config
+            && let Ok(path) = default_hosts_path()
+            && path.exists()
+        {
+            paths_to_watch.push(path);
         }
 
         // 添加自定义路径

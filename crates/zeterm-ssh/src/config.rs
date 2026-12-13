@@ -69,6 +69,22 @@ impl Default for SshConfig {
 }
 
 impl SshConfig {
+    pub(crate) fn clear_credentials(&mut self) {
+        use zeroize::Zeroize;
+
+        for method in std::iter::once(&mut self.auth_method).chain(&mut self.fallback_auth_methods)
+        {
+            match method {
+                AuthMethod::Password(password) => {
+                    password.zeroize();
+                    *method = AuthMethod::None;
+                },
+                AuthMethod::PublicKey { passphrase, .. } => passphrase.zeroize(),
+                _ => {},
+            }
+        }
+    }
+
     /// 创建新的 SSH 配置
     pub fn new(host: impl Into<String>, username: impl Into<String>) -> Self {
         Self {
@@ -211,7 +227,11 @@ impl SshConfig {
 
     /// 获取完整的连接地址
     pub fn address(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        if self.host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 
     /// 验证配置是否有效
@@ -225,19 +245,20 @@ impl SshConfig {
         if matches!(self.auth_method, AuthMethod::None) {
             return Err(SshConfigError::MissingAuthMethod);
         }
-        if let AuthMethod::PublicKey { ref key_path, .. } = self.auth_method {
-            if !key_path.exists() {
-                return Err(SshConfigError::KeyFileNotFound(key_path.clone()));
-            }
+        if let AuthMethod::PublicKey { ref key_path, .. } = self.auth_method
+            && !key_path.exists()
+        {
+            return Err(SshConfigError::KeyFileNotFound(key_path.clone()));
         }
         Ok(())
     }
 }
 
 /// 认证方式
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
 pub enum AuthMethod {
     /// 未设置认证方式
+    #[default]
     None,
     /// 密码认证
     Password(String),
@@ -254,29 +275,30 @@ pub enum AuthMethod {
     KeyboardInteractive,
 }
 
-impl Default for AuthMethod {
-    fn default() -> Self {
-        Self::None
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "None",
+            Self::Password(_) => "Password([redacted])",
+            Self::PublicKey { .. } => "PublicKey([redacted])",
+            Self::Agent => "Agent",
+            Self::KeyboardInteractive => "KeyboardInteractive",
+        })
     }
 }
 
 /// 主机密钥验证策略
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HostKeyVerification {
     /// 自动接受所有主机密钥（不安全，仅用于测试）
     AutoAccept,
     /// 严格验证，必须在 known_hosts 中存在
     Strict,
     /// 首次连接时询问用户
+    #[default]
     AskOnFirstConnect,
     /// 使用指定的 known_hosts 文件
     KnownHostsFile(PathBuf),
-}
-
-impl Default for HostKeyVerification {
-    fn default() -> Self {
-        Self::AskOnFirstConnect
-    }
 }
 
 /// SSH 配置错误
@@ -324,6 +346,10 @@ mod tests {
     fn test_ssh_config_address() {
         let config = SshConfig::new("example.com", "user").with_port(2222);
         assert_eq!(config.address(), "example.com:2222");
+        let ipv6 = SshConfig::new("2001:db8::1", "fixture").with_port(2222);
+        assert_eq!(ipv6.address(), "[2001:db8::1]:2222");
+        assert_eq!(ipv6.host, "2001:db8::1");
+        assert_eq!(SshConfig::new("[::1]", "fixture").address(), "[::1]:22");
     }
 
     #[test]

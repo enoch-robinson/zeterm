@@ -32,12 +32,27 @@ tracing.workspace = true
 
 # Utilities
 dirs.workspace = true
-chrono.workspace = true
 uuid.workspace = true
 
-# Secret storage
+# Encrypted local archives
+age = { version = "0.11.5", default-features = false }
+sha2 = "0.10"
+same-file = "1"
+zeroize = { version = "1", features = ["serde"] }
+tempfile = "3.8"
+
+# Without an explicit platform backend keyring 3 defaults to an in-memory mock.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios")))'.dependencies]
 keyring.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
-tempfile = "3.8"

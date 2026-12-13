@@ -37,11 +37,14 @@ mod agent;
 mod auth;
 mod config;
 mod connection;
+pub mod connection_manager;
 mod handler;
 mod keepalive;
 mod known_hosts;
 mod reconnect;
+pub mod reconnect_controller;
 mod sftp;
+mod trust;
 
 // 重新导出主要类型
 pub use agent::{
@@ -76,7 +79,7 @@ pub use known_hosts::{
 };
 
 pub use sftp::{
-    DirEntry, EntryType, FilePermissions, ProgressCallback, SftpClient, SftpConfig, SftpError,
+    CopyProgress, DirEntry, EntryType, FilePermissions, SftpClient, SftpConfig, SftpError,
     SftpResult, TransferDirection, TransferProgress, TransferState, TransferTask, TransferTaskId,
     format_duration, format_file_size, format_time,
 };

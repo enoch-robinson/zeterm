@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
+default-members = ["zeterm-nsh"]
 members = [
-    "crates/zeterm",
+    "zeterm-nsh",
     "crates/zeterm-core",
     "crates/zeterm-mock",
     "crates/zeterm-ssh",
@@ -14,26 +15,14 @@ edition = "2024"
 rust-version = "1.92"
 authors = ["Zeterm Team"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/example/zeterm"
 
 [workspace.dependencies]
 # Internal crates
 zeterm-core = { path = "crates/zeterm-core" }
-zeterm-mock = { path = "crates/zeterm-mock" }
-zeterm-ssh = { path = "crates/zeterm-ssh" }
-zeterm-storage = { path = "crates/zeterm-storage" }
-
-# UI Framework
-# Use git version to fix ashpd compatibility issue
-gpui = { git = "https://github.com/zed-industries/zed", default-features = false, features = ["font-kit"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", branch = "main" }
-
-# Terminal emulation
-alacritty_terminal = "0.25.1"
 
 # SSH
 # ECDSA key support (NIST P-256, P-384, P-521) is built-in via p256/p384/p521 dependencies
-russh = "0.56.0"
+russh = "0.66.1"
 russh-sftp = "2.1.1"
 
 # Async runtime
@@ -57,7 +46,6 @@ anyhow = "1.0.100"
 
 # Logging
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 
 # Utilities
 uuid = { version = "1.0", features = ["v4", "serde"] }
@@ -76,10 +64,3 @@ debug = true
 opt-level = 3
 lto = "thin"
 strip = true
-
-# Patch to fix ashpd 0.11.0 compatibility issue
-# Use Zed's git version which has compatible dependencies
-# This ensures gpui-component also uses the git version of gpui
-# Note: features and default-features are configured in workspace.dependencies
-[patch.crates-io]
-gpui = { git = "https://github.com/zed-industries/zed" }

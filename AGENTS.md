@@ -1,70 +1,10 @@
-# AGENTS.md
+# Zeterm
 
-## Project overview
-Zeterm is a terminal emulator built with Rust and GPUI (Zed's UI framework). It uses alacritty_terminal for terminal emulation and supports SSH connections via russh.
+仓库根是唯一 Cargo 工作区。`cargo run --locked` 启动 `zeterm-nsh` 的 `zeterm` 桌面程序。NSH CLI 在 `zeterm-nsh/` 运行。开发命令、系统依赖见 [应用指南](zeterm-nsh/README.md)。
 
-**Architecture**: Workspace-based monorepo with 5 crates:
-- `zeterm` - Main application (GUI + bin)
-- `zeterm-core` - Core terminal logic and file watching
-- `zeterm-ssh` - SSH client functionality
-- `zeterm-storage` - SQLite persistence layer
-- `zeterm-mock` - Test mocks
-
-## Build and test commands
-```bash
-# Build entire workspace
-cargo build
-
-# Build release binary
-cargo build --release
-
-# Run tests for all crates
-cargo test --workspace
-
-# Run tests for specific crate
-cargo test -p zeterm-core
-
-# Check code without building
-cargo check
-
-# Run Clippy lints
-cargo clippy --workspace
-
-# Format code
-cargo fmt
-
-# Clean build artifacts
-cargo clean
-```
-
-## Code style guidelines
-- **Rust edition**: 2024 (requires Rust 1.92+)
-- **Formatter**: Use `rustfmt.toml` config (max_width: 100, 4 spaces)
-- **Linter**: Use `clippy.toml` config
-- **Imports**: Group as StdExternalCrate, granularity: Module
-- **Async**: Use `tokio::time::sleep` instead of `std::thread::sleep`
-- **Mutex**: Use `parking_lot::Mutex` or `tokio::sync::Mutex`, not `std::sync::Mutex`
-- **Wildcard imports**: Allowed for `gpui::*` and `gpui::prelude::*`
-
-## Testing instructions
-- Run `cargo test --workspace` before committing
-- Check lints: `cargo clippy --workspace -- -D warnings`
-- Format check: `cargo fmt -- --check`
-- CI runs on: Windows x64, Linux x64, macOS x64, macOS ARM64
-- Find CI config in `.github/workflows/build.yml`
-
-## Security considerations
-- SSH keys handled via russh library (supports ECDSA P-256/P-384/P-521)
-- Credentials stored via `keyring` crate (OS keychain)
-- SQLite database for session storage
-
-## Dev environment tips
-- **Linux deps**: `libxcb-*`, `libwayland-dev`, `libvulkan-dev`, `libssl-dev`
-- **macOS deps**: `cmake` (via brew)
-- **Windows deps**: `cmake` (via chocolatey)
-- Use `cargo run -p zeterm` to run the GUI app
-- Enable logging: `RUST_LOG=debug cargo run`
-
-## Dependencies notes
-- GPUI pulled from Zed's git repo (not crates.io)
-- `patch.crates-io` redirects gpui to git version for ashpd compatibility
+- 持续重构时先读 [GOAL.md](GOAL.md)、[完整目标](docs/nsh/OBJECTIVE.md)与所列规格。以[实施台账](.agents/tasks/nsh-rebuild/plan.md)为唯一进度源。按用户最新要求，旧版图形界面已退场，不再运行或对比旧版。
+- 修改窗口、布局、组件或动效时，先读 [DESIGN.md](DESIGN.md) 和 NSH 指南。Rust 原生控件放在 `zeterm-nsh/src/ui`，主题来自 `theme.json`。涉及可见变化要实际运行，按[质量门禁](docs/nsh/QUALITY.md)留证。
+- 业务实体与状态机在 `zeterm-core`，SSH/SFTP 在 `zeterm-ssh`，存储和迁移在 `zeterm-storage`。`zeterm-mock` 只用于测试。核对功能是否已接入应用，不能仅凭后端存在宣布可用。
+- 数据迁移先读[架构与回退约束](docs/nsh/ARCHITECTURE.md)。只用隔离目录和合成数据测试，避免调用真实密钥链；不得记录凭据或原始会话流。
+- 使用 Rust 2024、仓库 rustfmt 和 Clippy 配置。异步延迟使用 `tokio::time::sleep`，互斥锁使用 `parking_lot` 或 `tokio::sync`。NSH 界面线程不执行阻塞 I/O。
+- 提交前在根运行 `cargo fmt --all -- --check`、`cargo check --workspace --all-targets --locked`、`cargo test --workspace --locked`、`cargo clippy --workspace --locked -- -D warnings`。应用变更再运行 `cd zeterm-nsh && nsh check && nsh test`。平台构建矩阵见 `.github/workflows/build.yml`。

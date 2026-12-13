@@ -115,6 +115,6 @@ delay = min(reconnect_initial_delay_ms * reconnect_backoff_multiplier^(attempt-1
 
 ## 五、相关文档
 
-- [API.md](../API.md) - 状态机 API 定义
-- [ARCHITECTURE.md](../ARCHITECTURE.md) - 架构总览
-- [IMPLEMENTATION.md](../IMPLEMENTATION.md) - 实现指南
+- [源码](../../crates/zeterm-core/src/state) - 状态机 API 定义
+- [架构与迁移](../nsh/ARCHITECTURE.md) - 架构总览
+- [功能契约](../nsh/FEATURES.md) - 实现指南

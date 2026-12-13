@@ -13,13 +13,16 @@ zeterm-core.workspace = true
 # SSH
 russh.workspace = true
 russh-sftp.workspace = true
+# OpenSSH hashed hostnames (|1|)
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
 
 # Async
 async-trait.workspace = true
 futures.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tokio-stream = "0.1"
 
 # Error handling
 thiserror.workspace = true
@@ -29,7 +32,9 @@ anyhow.workspace = true
 tracing.workspace = true
 
 # Utilities
+chrono.workspace = true
 parking_lot.workspace = true
+zeroize = "1"
 dirs.workspace = true
 
 [dev-dependencies]

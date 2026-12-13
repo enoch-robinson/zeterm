@@ -1,6 +1,6 @@
 # PERSISTENCE.md
 
-> 配置管理与数据持久化
+> 历史格式，仅供导入与回滚参考。新版不直接打开此目录。
 
 ---
 
@@ -202,6 +202,6 @@ password = "keychain:dev-password"
 
 ## 七、相关文档
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md) - 架构设计
-- [API.md](./API.md) - 配置实体定义
-- [USER_GUIDE.md](./USER_GUIDE.md) - 用户配置指南
+- [架构与迁移](./nsh/ARCHITECTURE.md) - 架构设计
+- [源码](../crates/zeterm-core/src/config) - 配置实体定义
+- [使用指南](../zeterm-nsh/README.md) - 用户配置指南

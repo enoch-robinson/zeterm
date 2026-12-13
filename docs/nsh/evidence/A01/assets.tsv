@@ -1,0 +1,125 @@
+path	git_blob	disposition	gate	rationale	result
+.github/workflows/build.yml	97d31a796bc65765a72430c32ac719a0b71e7ecd	替换	E03	将 GPUI 依赖、入口与制品路径切到 NSH，保留平台矩阵	已切换 NSH
+.gitignore	ce4ee22ad664098a4058c13e3738d4250a6385cb	保留	A01	保留用户数据及构建缓存排除规则	待核验
+AGENTS.md	9534fc24ec7bb5b43c7718fa5b4a204520dd9792	迁移	E03	切换入口后更新命令与模块约束	已切换 NSH
+Cargo.lock	1e593766face31c239e3018f5f11c5d0f9bdb585	替换	E03	从收敛后的工作区重算并核对依赖来源	已切换 NSH
+Cargo.toml	992000de33cc64e7c7df1b78cfb1215933493ae2	迁移	E03	收敛成员与特性，去掉 GPUI 直接依赖和 Zed patch	已切换 NSH
+ISSUES.md	cef71815c80dc72ba8c5778a80e11cc71fdb7f52	保护	A01	开工前已删除，不恢复、不纳入清理提交	未触碰
+clippy.toml	337185b7b0794f154def63b32d1bc5b81f7ff2a3	保留	E03	沿用工程检查，复核旧路径例外	已切换 NSH
+crates/zeterm-core/Cargo.toml	4e1660fefed59d762f8d1f21ab31fddf7d3d2f61	迁移	B07	保留无 UI 耦合的错误与连接契约，核减依赖	待核验
+crates/zeterm-core/src/config/app_config.rs	cec0ea84aaa5a51e10a26aec714f7f589834207a	迁移	B04	复用主机配置读取，校验变更监听与幂等导入	待核验
+crates/zeterm-core/src/config/hosts_config.rs	f028e429b65d76ccd8714261f278bba1fb3ce20c	迁移	B04	复用主机配置读取，校验变更监听与幂等导入	待核验
+crates/zeterm-core/src/config/mod.rs	62bb88ca8d933b1bf3baba626bd26d63435bc736	迁移	B04	复用主机配置读取，校验变更监听与幂等导入	待核验
+crates/zeterm-core/src/config/watcher.rs	1e5853c88c9c7e5b9215ec01946ce5a8b31bb24d	迁移	B04	复用主机配置读取，校验变更监听与幂等导入	待核验
+crates/zeterm-core/src/entities/host.rs	5a391b0e65fba4422e3263c84c597db3e14f6c74	迁移	B03	资产实体转稳定 ID，分离凭据引用	待核验
+crates/zeterm-core/src/entities/mod.rs	25435d0fdd9454585bdd8b3fc79f57a99ae648b6	迁移	B03	资产实体转稳定 ID，分离凭据引用	待核验
+crates/zeterm-core/src/errors/mod.rs	d18f5e0f36d0ba3f4714e2306d0ff287b5841c7e	迁移	B07	保留无 UI 耦合的错误与连接契约，核减依赖	待核验
+crates/zeterm-core/src/lib.rs	66e5c8a0d849473ff2c0fca47dda25f4542c055c	迁移	B07	保留无 UI 耦合的错误与连接契约，核减依赖	待核验
+crates/zeterm-core/src/state/mod.rs	5753e9e2d4804d55bc047a7cd77bcc896e5adc58	迁移	B08	保留状态转换用例，增加连接代次和取消	待核验
+crates/zeterm-core/src/state/state_machine.rs	0e408e35bb0dd19482148073da6e8a56ca967b6a	迁移	B08	保留状态转换用例，增加连接代次和取消	待核验
+crates/zeterm-core/src/traits/connection.rs	583875694649b1dbba9ccadf7edc12c985b6d0a3	迁移	B07	保留无 UI 耦合的错误与连接契约，核减依赖	待核验
+crates/zeterm-core/src/traits/mod.rs	3109c7090f777522ffbf214dff2c6b707b38415c	迁移	B07	保留无 UI 耦合的错误与连接契约，核减依赖	待核验
+crates/zeterm-mock/Cargo.toml	e0a455ddfa48620119c1b3f3478e528a3a45c358	迁移	B07	仅测试使用，不允许生产回退到替身	待核验
+crates/zeterm-mock/src/lib.rs	95ca05992244ac148278e166b917700125c7102d	迁移	B07	仅测试使用，不允许生产回退到替身	待核验
+crates/zeterm-ssh/Cargo.toml	64b8ac49fe139b5bca4ade94bfa1c60d771f96fb	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/agent.rs	33db0457b1b7ac5635177e9f0e27275b3622e3ef	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/auth.rs	9f77293723aefbed7f92eae55ba4fcfccccd087a	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/config.rs	02aa512f5a6a8814d70a3444c818c191a91e89db	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/connection.rs	dc19d890485171a927ef5dac839c8755680f3823	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/handler.rs	e35f8957eb6daaf572590ed8cce389653fba7649	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/keepalive.rs	f51405580b0f98819e2958df42be64acae8ab381	迁移	B08	验证休眠、超时与退出清理	待核验
+crates/zeterm-ssh/src/known_hosts.rs	16bb6ad823a2ba5ea4e78cee72244904d902511f	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/lib.rs	f17ff5577dac968608cd932faef57ab05d209240	迁移	B07	复用 russh 协议边界，验证指纹变化拒绝	待核验
+crates/zeterm-ssh/src/reconnect.rs	df5dcdde20ca6c06275006990639b153632d54bd	迁移	B08	重连不重放输入	待核验
+crates/zeterm-ssh/src/sftp.rs	adf95d3426b1e9f6fa29ff237bd4920e4b5e4eb7	迁移	C05	与文件队列分离，复核大目录与取消	待核验
+crates/zeterm-ssh/tests/host_key_verification_test.rs	c4c15b0971b81c42403bc37ad8dfb5b8f5e9f878	保留	B07	使用受控测试端复核认证、主机信任与保活	待核验
+crates/zeterm-ssh/tests/integration_test.rs	29e01c49ee6833313c57ae7205243b6ee7216c04	保留	B07	使用受控测试端复核认证、主机信任与保活	待核验
+crates/zeterm-ssh/tests/keepalive_test.rs	9258f4871ef9710807963841084cd431af260901	保留	B07	使用受控测试端复核认证、主机信任与保活	待核验
+crates/zeterm-ssh/tests/ssh_integration_test.rs	d9d6256d1113ffa9304d0c3f6219caaaf4828ed2	保留	B07	使用受控测试端复核认证、主机信任与保活	待核验
+crates/zeterm-storage/Cargo.toml	2de6e8fdd2706227ef2439f5db25f35e7189901d	迁移	B04	旧库一致快照、校验引用和回滚演练	待核验
+crates/zeterm-storage/migrations/20240101000001_create_hosts_table.sql	93df617520cd83f7f11044f91264784cf5ab9ffa	保留	B04	固定历史模式与迁移夹具，禁止在新库复建明文密码列	待核验
+crates/zeterm-storage/migrations/20240101000002_create_connection_history_table.sql	0dc0a4d273bfcbb1fc3fc9314d94f6c15172415b	保留	B04	固定历史模式与迁移夹具，禁止在新库复建明文密码列	待核验
+crates/zeterm-storage/migrations/20240101000003_create_secrets_table.sql	411f7357b36420621156eb987f0c15de0db649d0	保留	B04	固定历史模式与迁移夹具，禁止在新库复建明文密码列	待核验
+crates/zeterm-storage/src/database.rs	ec5bf3d152612ae433805b3cf6302394e4171eed	迁移	B04	旧库一致快照、校验引用和回滚演练	待核验
+crates/zeterm-storage/src/lib.rs	b78594365b10a41fbb7a32aecd03b5bc170efba7	迁移	B04	旧库一致快照、校验引用和回滚演练	待核验
+crates/zeterm-storage/src/repository/connection_history.rs	00f09c84721036cc085378f4d8f0424fa63259f4	迁移	B04	旧库一致快照、校验引用和回滚演练	待核验
+crates/zeterm-storage/src/repository/host_repository.rs	3a01f1e3c494a1f4b287c146cd42ba3ed68606f5	迁移	B04	旧库一致快照、校验引用和回滚演练	待核验
+crates/zeterm-storage/src/repository/mod.rs	84503cfbb5875d2835f0037aa807760a06829336	迁移	B04	旧库一致快照、校验引用和回滚演练	待核验
+crates/zeterm-storage/src/secret.rs	44ecf21d6498e87eabae954d9361dbe526253203	替换	B02	系统安全存储，旧 SQLite 秘密仅供只读迁移	待核验
+crates/zeterm/Cargo.toml	45cb13b1a474af5d3f2245d8c51dfe6a24fb1e95	删除	E03	用户指定移除旧版应用层	已删除
+crates/zeterm/src/app/mod.rs	9ae89245f76184726adcd68d372b5106ca9c3f78	删除	E03	用户指定移除旧版应用层	已删除
+crates/zeterm/src/app/runtime.rs	b04bc438c77393ecfcf998b91cd32870086236e2	删除	E03	用户指定移除旧版应用层	已删除
+crates/zeterm/src/app/session/connection_manager.rs	6cb7b2c0d020fe077ba0a0bc28af7be8fff79f3b	迁移	B08	统一为单一会话所有者	已迁入 crates/zeterm-ssh/src/connection_manager.rs
+crates/zeterm/src/app/session/mod.rs	a1f11d2b742498c9084b901d58e1878651bad539	替换	B08	统一为单一会话所有者	已删除
+crates/zeterm/src/app/session/reconnect_controller.rs	b1ffdf04ae085a4e5635020d7ffabda09b874450	迁移	B08	统一为单一会话所有者	已迁入 crates/zeterm-ssh/src/reconnect_controller.rs
+crates/zeterm/src/app/session/session_coordinator.rs	b6a5df35a2acc28703d94e62a96842bb2bdcf11f	替换	B08	统一为单一会话所有者	已删除
+crates/zeterm/src/app/terminal/mod.rs	4241fc52fde95267b6bdd53cc600000d02c9c892	替换	B06	迁移行为测试，优先 NSH VT	已删除；替代行为按契约验收
+crates/zeterm/src/app/terminal/terminal_state.rs	9cfa697876041deb3ff957fc27f2a10da5eab9f3	替换	B06	迁移行为测试，优先 NSH VT	已删除；替代行为按契约验收
+crates/zeterm/src/lib.rs	4f18d4d60a932f08a3769a30600a482c2238ca62	删除	E03	用户指定移除旧版应用层	已删除
+crates/zeterm/src/logging.rs	f07a1815ebf47d2e2434de269a0cf5b3266c55fd	迁移	B02	过滤敏感值与终端流	已删除
+crates/zeterm/src/main.rs	b76183f4cf40c4164b6f7747fbaceae95c519ecc	删除	E03	用户指定移除旧版应用层	已删除
+crates/zeterm/src/ui/app_theme.rs	bf9ca2f6c8229df6e7554c6add021614db30e833	替换	A03	双主题令牌与三态外观偏好	已删除；替代行为按契约验收
+crates/zeterm/src/ui/components/mod.rs	87519df9cbb83c76d820ee50cd70eb7676dfdc77	替换	A03	NSH 语义控件及统一样式	已删除；替代行为按契约验收
+crates/zeterm/src/ui/components/text_input.rs	f8d886cc8c86a247e2b623e07c80503c6009ae51	替换	A03	NSH 语义控件及统一样式	已删除；替代行为按契约验收
+crates/zeterm/src/ui/connection_manager.rs	6969b6e9fc8ad9370342347dd4163bc7f45c04a0	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/dialogs/close_confirm_dialog.rs	d19e0b718f63ed1af43dee41b1da053e5776098e	替换	B07	复核取消、焦点恢复、指纹与关闭确认	已删除；替代行为按契约验收
+crates/zeterm/src/ui/dialogs/delete_confirm_dialog.rs	6abe6438e1347485219ec693e35631ba122b3786	替换	B07	复核取消、焦点恢复、指纹与关闭确认	已删除；替代行为按契约验收
+crates/zeterm/src/ui/dialogs/error_notification.rs	e5bd9424954b665039e871cd126c8faf87578daf	替换	B07	复核取消、焦点恢复、指纹与关闭确认	已删除；替代行为按契约验收
+crates/zeterm/src/ui/dialogs/host_connection_dialog.rs	aef3c2286a9e1d5ed858a0134e75a1553eaf5b02	替换	B07	复核取消、焦点恢复、指纹与关闭确认	已删除；替代行为按契约验收
+crates/zeterm/src/ui/dialogs/host_key_channel.rs	fbb3abe5439c6c57444a139a0a4d5cf0323fc542	替换	B07	复核取消、焦点恢复、指纹与关闭确认	已删除；替代行为按契约验收
+crates/zeterm/src/ui/dialogs/host_key_dialog.rs	6113b29c8f6fe1fec70a62ac5d6972c8a49f4963	替换	B07	复核取消、焦点恢复、指纹与关闭确认	已删除；替代行为按契约验收
+crates/zeterm/src/ui/dialogs/mod.rs	867d249caaea6cb002cdbf19a064d11d447f6ce2	替换	B07	复核取消、焦点恢复、指纹与关闭确认	已删除；替代行为按契约验收
+crates/zeterm/src/ui/host_list/host_list_view.rs	a712ad18223f95f7354806893b7b5a4360882e6d	替换	B03	改为稳定 ID 虚拟列表	已删除；替代行为按契约验收
+crates/zeterm/src/ui/host_list/mod.rs	6b97180aad4f6fa42f2e481e8062d28aca2253f1	替换	B03	改为稳定 ID 虚拟列表	已删除；替代行为按契约验收
+crates/zeterm/src/ui/main_window.rs	33fa708a99d7ec0f5b1aa5d7a663ff718cf94b37	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/mod.rs	1ce2a9b3ffd105bc3107113e802b61241f4a47f0	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/sftp/file_list.rs	88914fdbd065582e8c90dd3f6256780cfc343061	替换	C06	NSH 双栏与后台队列覆盖后退出	已删除；替代行为按契约验收
+crates/zeterm/src/ui/sftp/mod.rs	d842fd001dde5dd0fd920034fbef0415ccc5b7b6	替换	C06	NSH 双栏与后台队列覆盖后退出	已删除；替代行为按契约验收
+crates/zeterm/src/ui/sftp/path_bar.rs	cdcfa916ebe1d9219f993e47189279d5f3ff9dc0	替换	C06	NSH 双栏与后台队列覆盖后退出	已删除；替代行为按契约验收
+crates/zeterm/src/ui/sftp/sftp_view.rs	88bbd034bc7efedf077446ec70a93eae9c44aff9	替换	C06	NSH 双栏与后台队列覆盖后退出	已删除；替代行为按契约验收
+crates/zeterm/src/ui/sftp/transfer_queue.rs	729a142700179bd46f99a13276c9531b06f8cd5b	替换	C06	NSH 双栏与后台队列覆盖后退出	已删除；替代行为按契约验收
+crates/zeterm/src/ui/split_pane/mod.rs	ca23bcdef1cfac62dd2ee8d4514cd9d92e282289	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/split_pane/split_view.rs	8256b7fd570832107fd0316004553caba83b0871	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/status_bar.rs	365377a31d2ce4093391b7dc4b1f42672d2bfe57	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/tab_manager.rs	24c0c3a38e1dfee5a198b373df684d74371c8a25	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/tab_view.rs	3adf990e134e4296249680569c0e3bf97ffeedcb	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_pane_manager.rs	bf6b48762268d661cab5149cdcf15b116a43f154	替换	B09	窗口、分屏、标签和状态交给 NSH 工作台	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/clipboard.rs	ddf401a34f7e7607ac6937d738e21318e5e28b63	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/colors.rs	533692c2792125e65ebbd34da7609d3d12d56f89	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/font_metrics.rs	ab9c267af93c2021973bda1b443591d0eff477c4	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/fonts.rs	fd3b73fb555f3f1feb9216fdef09e2fdbe719963	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/hyperlink.rs	c55d592b029c53d801722829eaa570844ba0673f	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/ime.rs	fadfc6e55870db700a61d251034f0ef1d177224b	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/key_mapping.rs	5e57072b9df1ecb99dec92cb2ee95165f5224e87	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/mod.rs	5108b59f37909a5a6814f408456be35f8e7c610d	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/mouse.rs	f6b4c341fbdab07c6efcb7379392c2721dcfe7d5	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/mouse_report.rs	bb1471a4e7962b723bea82b59bb016a0af91aa60	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/resize.rs	c23ff7ca0374b6ca55dae7018285f92eccc43138	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/search.rs	6f5fb702a64d7ebddebb4cd05b09263fbaacbe24	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/selection.rs	1ff24ff667666ac1378de8791241c477c22af15d	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/shortcuts.rs	83418b3be546f4765cc16e78f9bfcf125de6784e	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/terminal_element.rs	71a041d97e5d8be4b467e1cf7fdd595222c2074f	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/theme.rs	db044f6e08e7c49d2aa24444aa2c13d3e56f8fe8	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/src/ui/terminal_view/wide_char.rs	88250d4b8d94728cdf93ee4cee53b7a9e5ae8b70	替换	B06	键位、IME、鼠标、宽字符与选择回归后退出旧绘制	已删除；替代行为按契约验收
+crates/zeterm/tests/integration_test.rs	933364e8dba2594ea294704dcf617809a3166d35	迁移	E03	移植回归断言，不按测试数量删减	已迁入 crates/zeterm-mock/tests/connection.rs（非界面用例）
+crates/zeterm/tests/ui_integration_test.rs	32fc2f35af3ee7608272dbe609d846a75a39f3f0	迁移	E03	移植回归断言，不按测试数量删减	已迁入 crates/zeterm-storage/tests/database.rs（非界面用例）
+docs/API.md	78b220eb7ec0009bd2db5969f086fbfc13825bcf	替换	E03	更新 API、架构、实现指南及用户手册	已删除
+docs/ARCHITECTURE.md	356b7c7bc9594ad2fc5034da33f6f50716988acc	替换	E03	更新 API、架构、实现指南及用户手册	已删除
+docs/IMPLEMENTATION.md	b1fb1877316333f1905f600bdad17c8a8f0357b9	替换	E03	更新 API、架构、实现指南及用户手册	已删除
+docs/PERSISTENCE.md	53aeaeeb17cc21f30626bf3b45e5f2efcd75cf05	迁移	B04	保留历史格式与兼容边界	待核验
+docs/README.md	019d7136a22b47251ebfac445e5018235cd75bfc	迁移	E03	保留新增蓝图索引，更新现行入口	已切换 NSH
+docs/USER_GUIDE.md	16be8fdc925a1fd33bb8f4731109a564c6f30787	替换	E03	更新 API、架构、实现指南及用户手册	已删除
+docs/core/error-handling.md	b0a9d172f020b75dc0ae32b1a7322e8a5c043bad	迁移	B08	按新状态机和错误恢复路径更新	待核验
+docs/core/state-machine.md	948bce5dd18a6646481f96adccaa6c195d6403c8	迁移	B08	按新状态机和错误恢复路径更新	待核验
+docs/modules/sftp.md	8e7c1509f7a5bfe46cb9cff71cc3a9f0632e35b2	迁移	C06	按实测协议与文件行为更新	已删除
+docs/modules/ssh-backend.md	dee0d928dc25432c259f82a9a51cd5eaad0c0820	迁移	C06	按实测协议与文件行为更新	待核验
+docs/reference/key-mappings.md	94b2ac76257baa7f2f6273087d03cee55ac3a159	迁移	C07	保留快捷键对照和终端转发规则	已删除
+docs/reference/quick-reference.md	8ff701fc8d1625abd7b790282f415711da37fb77	迁移	C07	保留快捷键对照和终端转发规则	已删除
+docs/research/terminal-element-analysis-part2.md	03d05de76491f3439da6d34445e0451ac9de7f2b	删除	E03	提取有效回归行为后移除旧 Zed 绘制研究	已删除
+docs/research/terminal-element-analysis.md	b4f971be6850a238035dadb1577f0fb77de0c44f	删除	E03	提取有效回归行为后移除旧 Zed 绘制研究	已删除
+docs/research/zed-terminal-analysis.md	3d443f8c1c6f6af1071f05589c0fa3d549609519	删除	E03	提取有效回归行为后移除旧 Zed 绘制研究	已删除
+docs/research/zed-terminal-paint-analysis.md	fd161f0eecc5b1bc8aec629c655923a3eff0446b	删除	E03	提取有效回归行为后移除旧 Zed 绘制研究	已删除
+examples/hosts.toml.example	a62141cba476c677547116ce985c29cef4b371e3	迁移	B04	验证旧配置导入及脱敏样例	待核验
+examples/themes/custom-template.toml	32ef4d190d950793592a23b495fee8f774647bc2	迁移	B06	校验 ANSI 色板导入，清理不再支持的格式	待核验
+examples/themes/dracula.toml	f8c41e53e799881436f980e9c003493fd3eabb4a	迁移	B06	校验 ANSI 色板导入，清理不再支持的格式	待核验
+rustfmt.toml	2cd0957ab9bb2975af65b99677382a9a5ccf4773	保留	E03	统一格式；记录稳定工具链不支持的选项	待核验

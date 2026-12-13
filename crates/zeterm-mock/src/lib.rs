@@ -3,13 +3,13 @@
 //! 提供用于测试和开发的 Mock 终端连接后端。
 
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
@@ -46,7 +46,7 @@ pub struct MockConnection {
     config: MockConfig,
     /// 数据接收通道发送端
     data_tx: mpsc::Sender<Vec<u8>>,
-    /// 数据接收通道接收端（只能取出一次，使用 std::sync::Mutex 避免异步阻塞）
+    /// 数据接收通道接收端（只能取出一次）
     data_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     /// 是否已连接
     connected: AtomicBool,
@@ -189,10 +189,7 @@ impl TerminalConnection for MockConnection {
 
     fn receive_stream(&self) -> BoxStream<'static, Result<Vec<u8>, ConnectionError>> {
         // 尝试获取接收端（只能获取一次）
-        let rx = {
-            let mut guard = self.data_rx.lock().expect("Failed to acquire data_rx lock: this should never happen as receiver is only taken once");
-            guard.take()
-        };
+        let rx = self.data_rx.lock().take();
 
         match rx {
             Some(rx) => {

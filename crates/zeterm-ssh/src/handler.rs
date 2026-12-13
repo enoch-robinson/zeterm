@@ -8,12 +8,13 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use russh::ChannelId;
 use russh::client::{Handler, Session};
-use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey, PublicKeyBase64};
+use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::config::HostKeyVerification;
-use crate::known_hosts::{KeyType, KnownHostsStore, VerificationResult};
+use crate::known_hosts::KNOWN_HOSTS_FILENAME;
+use crate::trust::{self, Decision};
 
 /// SSH 数据接收器类型
 pub type DataSender = mpsc::UnboundedSender<Vec<u8>>;
@@ -47,10 +48,16 @@ pub enum HandlerState {
     Disconnected,
 }
 
+#[derive(Clone)]
+pub(crate) enum Block {
+    Unverified,
+    Changed { saved: String, received: String },
+}
+
 /// SSH 事件处理器
-///
-/// 实现 russh 的 Handler trait，处理 SSH 连接的各种事件。
 pub struct SshHandler {
+    pub(crate) host_key_blocked: Arc<Mutex<Option<Block>>>,
+    pub(crate) pending: Option<tokio_util::sync::CancellationToken>,
     /// 数据发送通道（Option 允许在断开时关闭）
     data_sender: Option<DataSender>,
     /// 主机密钥验证策略
@@ -63,12 +70,8 @@ pub struct SshHandler {
     server_host: String,
     /// 服务器端口
     server_port: u16,
-    /// Known hosts 存储
-    known_hosts_store: Arc<Mutex<Option<KnownHostsStore>>>,
     /// 主机密钥确认回调（用于首次连接时询问用户）
     host_key_confirm_callback: Option<HostKeyConfirmCallback>,
-    /// 不安全模式警告（仅记录一次）
-    insecure_warning_logged: Arc<Mutex<bool>>,
 }
 
 impl SshHandler {
@@ -87,36 +90,32 @@ impl SshHandler {
         server_port: u16,
         allow_insecure: InsecureFlag,
     ) -> Self {
-        // 根据验证策略初始化 KnownHostsStore
-        let known_hosts_store = match &host_key_verification {
-            HostKeyVerification::KnownHostsFile(path) => {
-                let mut store = KnownHostsStore::with_path(path);
-                if let Err(e) = store.load() {
-                    warn!("Failed to load known_hosts file: {}", e);
-                }
-                Some(store)
-            },
-            HostKeyVerification::Strict | HostKeyVerification::AskOnFirstConnect => {
-                // 使用默认路径
-                let mut store = KnownHostsStore::new();
-                if let Err(e) = store.load() {
-                    debug!("Failed to load default known_hosts: {}", e);
-                }
-                Some(store)
-            },
-            HostKeyVerification::AutoAccept => None,
-        };
+        Self::with_sender(
+            Some(data_sender),
+            host_key_verification,
+            server_host,
+            server_port,
+            allow_insecure,
+        )
+    }
 
+    pub(crate) fn with_sender(
+        data_sender: Option<DataSender>,
+        host_key_verification: HostKeyVerification,
+        server_host: String,
+        server_port: u16,
+        allow_insecure: bool,
+    ) -> Self {
         Self {
-            data_sender: Some(data_sender),
+            pending: None,
+            host_key_blocked: Arc::default(),
+            data_sender,
             host_key_verification,
             allow_insecure,
             state: Arc::new(Mutex::new(HandlerState::Initial)),
             server_host,
             server_port,
-            known_hosts_store: Arc::new(Mutex::new(known_hosts_store)),
             host_key_confirm_callback: None,
-            insecure_warning_logged: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -156,12 +155,8 @@ impl SshHandler {
                 },
             }
         } else {
-            // 没有回调时，默认接受并保存
-            warn!(
-                "No host key confirmation callback set, auto-accepting unknown host {}:{}",
-                host, port
-            );
-            Some(true)
+            warn!("No SSH host confirmation handler; rejecting unknown key");
+            None
         }
     }
 
@@ -187,426 +182,76 @@ impl SshHandler {
         }
     }
 
-    /// 从 PublicKey 提取密钥类型
-    ///
-    /// 使用 russh 官方 API 获取密钥算法类型，避免依赖不稳定的 Debug 格式。
-    fn extract_key_type(public_key: &PublicKey) -> KeyType {
-        match public_key.algorithm() {
-            Algorithm::Ed25519 => KeyType::Ed25519,
-            Algorithm::Rsa { .. } => KeyType::Rsa,
-            Algorithm::Ecdsa { curve } => match curve {
-                EcdsaCurve::NistP256 => KeyType::EcdsaSha2Nistp256,
-                EcdsaCurve::NistP384 => KeyType::EcdsaSha2Nistp384,
-                EcdsaCurve::NistP521 => KeyType::EcdsaSha2Nistp521,
+    pub fn known_hosts_path(&self) -> Option<PathBuf> {
+        match &self.host_key_verification {
+            HostKeyVerification::AutoAccept => None,
+            HostKeyVerification::KnownHostsFile(path) => Some(path.clone()),
+            HostKeyVerification::Strict | HostKeyVerification::AskOnFirstConnect => {
+                dirs::home_dir().map(|home| home.join(".ssh").join(KNOWN_HOSTS_FILENAME))
             },
-            Algorithm::Dsa => KeyType::Unknown("ssh-dss".to_string()),
-            Algorithm::SkEcdsaSha2NistP256 => KeyType::EcdsaSha2Nistp256,
-            Algorithm::SkEd25519 => KeyType::Ed25519,
-            Algorithm::Other(name) => KeyType::Unknown(format!("{:?}", name)),
-            // 处理未来可能添加的新变体
-            _ => KeyType::Unknown("unknown".to_string()),
         }
     }
 
-    /// 将 PublicKey 编码为字符串（用于存储和比较）
-    ///
-    /// 使用 base64 编码的公钥数据，与 OpenSSH known_hosts 格式兼容。
-    /// 这比 Debug 格式更稳定，不会因库版本升级而改变。
-    fn encode_public_key(public_key: &PublicKey) -> String {
-        // 使用 PublicKeyBase64 trait 获取 base64 编码的公钥数据
-        // 这与 OpenSSH 的 known_hosts 文件格式兼容
-        public_key.public_key_base64()
+    async fn lookup(&self, key: &PublicKey, remember: bool) -> Decision {
+        let Some(path) = self.known_hosts_path() else {
+            return Decision::Blocked;
+        };
+        let host = self.server_host.clone();
+        let port = self.server_port;
+        let key = key.clone();
+        match tokio::task::spawn_blocking(move || trust::check(&path, &host, port, &key, remember))
+            .await
+        {
+            Ok(Ok(result)) => result,
+            _ => {
+                error!("Cannot verify or persist SSH host identity");
+                Decision::Blocked
+            },
+        }
     }
 
-    /// 获取公钥的指纹（用于显示）
-    ///
-    /// 使用 russh 内置的 fingerprint 方法生成 SHA256 指纹，
-    /// 与 OpenSSH 的 `ssh-keygen -l` 输出格式兼容。
-    fn get_key_fingerprint(public_key: &PublicKey) -> String {
-        // 使用 SHA256 算法生成指纹，与 OpenSSH 默认行为一致
-        let fingerprint = public_key.fingerprint(HashAlg::Sha256);
-        fingerprint.to_string()
+    fn block_host_key(&self, reason: Block) -> bool {
+        *self.host_key_blocked.lock() = Some(reason);
+        false
     }
 
-    /// 异步验证主机密钥
-    async fn verify_host_key_async(&self, server_public_key: &PublicKey) -> bool {
-        let key_type = Self::extract_key_type(server_public_key);
-        let key_data = Self::encode_public_key(server_public_key);
-        let fingerprint = Self::get_key_fingerprint(server_public_key);
-
-        // 不安全模式：跳过所有验证
-        if self.allow_insecure {
-            let mut warning_logged = self.insecure_warning_logged.lock();
-            if !*warning_logged {
-                error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                error!("@       WARNING: INSECURE MODE ENABLED!       @");
-                error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                error!(
-                    "Host key verification is DISABLED for {}:{}",
-                    self.server_host, self.server_port
-                );
-                error!("This makes your connection vulnerable to");
-                error!("man-in-the-middle attacks!");
-                error!("Use this option ONLY in trusted test environments!");
-                *warning_logged = true;
-            }
-
-            warn!(
-                "Skipping host key verification for {}:{} (insecure mode)",
-                self.server_host, self.server_port
-            );
+    async fn verify_host_key_async(&self, key: &PublicKey) -> bool {
+        if self.allow_insecure || self.host_key_verification == HostKeyVerification::AutoAccept {
+            warn!("SSH host verification explicitly disabled");
             return true;
         }
-
-        info!(
-            "Verifying host key for {}:{} - Type: {}, Fingerprint: {}",
-            self.server_host, self.server_port, key_type, fingerprint
-        );
-
-        match &self.host_key_verification {
-            HostKeyVerification::AutoAccept => {
-                warn!(
-                    "Auto-accepting host key for {}:{} (insecure)",
-                    self.server_host, self.server_port
-                );
-                // 即使是自动接受，也保存到 known_hosts（如果有存储）
-                self.save_host_key(&key_type, &key_data);
-                true
+        match self.lookup(key, false).await {
+            Decision::Trusted => return true,
+            Decision::Blocked => return self.block_host_key(Block::Unverified),
+            Decision::Changed { saved, received } => {
+                return self.block_host_key(Block::Changed { saved, received });
             },
-
-            HostKeyVerification::Strict => {
-                self.verify_strict_async(&key_type, &key_data, &fingerprint)
-                    .await
+            Decision::Unknown if self.host_key_verification == HostKeyVerification::Strict => {
+                return false;
             },
-
-            HostKeyVerification::AskOnFirstConnect => {
-                self.verify_ask_on_first_connect_async(&key_type, &key_data, &fingerprint)
-                    .await
-            },
-
-            HostKeyVerification::KnownHostsFile(_path) => {
-                self.verify_with_known_hosts_async(&key_type, &key_data, &fingerprint)
-                    .await
-            },
+            Decision::Unknown => {},
         }
-    }
-
-    /// 严格模式验证：密钥必须在 known_hosts 中且匹配（异步版本）
-    async fn verify_strict_async(
-        &self,
-        key_type: &KeyType,
-        key_data: &str,
-        fingerprint: &str,
-    ) -> bool {
-        let store_guard = self.known_hosts_store.lock();
-
-        if let Some(store) = store_guard.as_ref() {
-            match store.verify(&self.server_host, self.server_port, key_type, key_data) {
-                VerificationResult::Match => {
-                    info!("Host key verified (strict mode): {}", fingerprint);
-                    true
-                },
-                VerificationResult::Unknown => {
-                    error!(
-                        "Host key verification failed (strict mode): unknown host {}:{}",
-                        self.server_host, self.server_port
-                    );
-                    error!(
-                        "Add the host key to known_hosts first, or use a different verification mode"
-                    );
-                    false
-                },
-                VerificationResult::Changed {
-                    expected_type,
-                    expected_key,
-                } => {
-                    error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                    error!("@WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!    @");
-                    error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                    error!("IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!");
-                    error!(
-                        "Someone could be eavesdropping on you right now (man-in-the-middle attack)!"
-                    );
-                    error!("Host: {}:{}", self.server_host, self.server_port);
-                    error!("Expected key type: {}, Got: {}", expected_type, key_type);
-                    error!(
-                        "Expected key: {}...",
-                        &expected_key[..expected_key.len().min(20)]
-                    );
-                    false
-                },
-                VerificationResult::Revoked => {
-                    error!(
-                        "Host key has been revoked for {}:{}",
-                        self.server_host, self.server_port
-                    );
-                    false
-                },
-            }
-        } else {
-            error!("Strict mode requires known_hosts store, but none available");
-            false
-        }
-    }
-
-    /// 首次连接询问模式：未知主机时询问用户（异步版本）
-    async fn verify_ask_on_first_connect_async(
-        &self,
-        key_type: &KeyType,
-        key_data: &str,
-        fingerprint: &str,
-    ) -> bool {
-        // 首先检查存储和验证结果，不跨越 await 持有锁
-        let verification_result = {
-            let store_guard = self.known_hosts_store.lock();
-            store_guard
-                .as_ref()
-                .map(|store| store.verify(&self.server_host, self.server_port, key_type, key_data))
-        };
-
-        if let Some(result) = verification_result {
-            match result {
-                VerificationResult::Match => {
-                    info!("Host key verified: {}", fingerprint);
-                    true
-                },
-                VerificationResult::Unknown => {
-                    // 异步等待用户确认
-                    let result = if let Some(ref callback) = self.host_key_confirm_callback {
-                        info!(
-                            "Unknown host {}:{}, asking user for confirmation",
-                            self.server_host, self.server_port
-                        );
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-                        callback(
-                            &self.server_host,
-                            self.server_port,
-                            key_type.as_str(),
-                            fingerprint,
-                            tx,
-                        );
-                        // 异步等待用户响应，超时 60 秒
-                        match tokio::time::timeout(tokio::time::Duration::from_secs(60), rx).await {
-                            Ok(result) => result.ok().flatten(),
-                            Err(_) => {
-                                warn!("Host key confirmation timed out after 60 seconds");
-                                None
-                            },
-                        }
-                    } else {
-                        warn!(
-                            "No host key confirmation callback set, auto-accepting unknown host {}:{}",
-                            self.server_host, self.server_port
-                        );
-                        warn!("This is insecure! Set a confirmation callback for production use.");
-                        Some(true)
-                    };
-                    match result {
-                        Some(save_to_known_hosts) => {
-                            info!(
-                                "User accepted host key for {}:{}",
-                                self.server_host, self.server_port
-                            );
-                            if save_to_known_hosts {
-                                self.save_host_key(key_type, key_data);
-                            } else {
-                                info!("User chose not to save host key to known_hosts");
-                            }
-                            true
-                        },
-                        None => {
-                            info!(
-                                "User rejected host key for {}:{}",
-                                self.server_host, self.server_port
-                            );
-                            false
-                        },
-                    }
-                },
-                VerificationResult::Changed {
-                    expected_type,
-                    expected_key,
-                } => {
-                    error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                    error!("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!    @");
-                    error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                    error!("Host: {}:{}", self.server_host, self.server_port);
-                    error!(
-                        "Expected: {} {}...",
-                        expected_type,
-                        &expected_key[..expected_key.len().min(20)]
-                    );
-                    error!("Got: {} {}", key_type, fingerprint);
-                    false
-                },
-                VerificationResult::Revoked => {
-                    error!(
-                        "Host key has been revoked for {}:{}",
-                        self.server_host, self.server_port
-                    );
-                    false
-                },
-            }
-        } else {
-            // 没有存储时，询问用户
-            if let Some(ref callback) = self.host_key_confirm_callback {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                callback(
-                    &self.server_host,
-                    self.server_port,
-                    key_type.as_str(),
-                    fingerprint,
-                    tx,
-                );
-                // 异步等待用户响应
-                let result =
-                    match tokio::time::timeout(tokio::time::Duration::from_secs(60), rx).await {
-                        Ok(result) => result.ok().flatten(),
-                        Err(_) => {
-                            warn!("Host key confirmation timed out after 60 seconds");
-                            None
-                        },
-                    };
-                // 没有 store，无法保存，只关心是否接受
-                match result {
-                    Some(_) => {
-                        info!("User accepted host key (no known_hosts store available)");
-                        true
-                    },
-                    None => {
-                        info!("User rejected host key");
-                        false
-                    },
-                }
-            } else {
-                warn!("No known_hosts store and no confirmation callback, auto-accepting");
-                true
-            }
-        }
-    }
-
-    /// 使用 known_hosts 文件验证（异步版本）
-    async fn verify_with_known_hosts_async(
-        &self,
-        key_type: &KeyType,
-        key_data: &str,
-        fingerprint: &str,
-    ) -> bool {
-        // 首先检查存储和验证结果，不跨越 await 持有锁
-        let verification_result = {
-            let store_guard = self.known_hosts_store.lock();
-            store_guard
-                .as_ref()
-                .map(|store| store.verify(&self.server_host, self.server_port, key_type, key_data))
-        };
-
-        if let Some(result) = verification_result {
-            match result {
-                VerificationResult::Match => {
-                    info!("Host key verified from known_hosts: {}", fingerprint);
-                    true
-                },
-                VerificationResult::Unknown => {
-                    // 首次连接，询问用户
-                    let result = if let Some(ref callback) = self.host_key_confirm_callback {
-                        info!(
-                            "Host {}:{} not in known_hosts, asking user",
-                            self.server_host, self.server_port
-                        );
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-                        callback(
-                            &self.server_host,
-                            self.server_port,
-                            key_type.as_str(),
-                            fingerprint,
-                            tx,
-                        );
-                        // 异步等待用户响应
-                        match tokio::time::timeout(tokio::time::Duration::from_secs(60), rx).await {
-                            Ok(result) => result.ok().flatten(),
-                            Err(_) => {
-                                warn!("Host key confirmation timed out after 60 seconds");
-                                None
-                            },
-                        }
-                    } else {
-                        warn!(
-                            "Host {}:{} not in known_hosts, no callback set, rejecting",
-                            self.server_host, self.server_port
-                        );
-                        None
-                    };
-
-                    match result {
-                        Some(save_to_known_hosts) => {
-                            if save_to_known_hosts {
-                                self.save_host_key(key_type, key_data);
-                            } else {
-                                info!("User chose not to save host key to known_hosts");
-                            }
-                            true
-                        },
-                        None => false,
-                    }
-                },
-                VerificationResult::Changed {
-                    expected_type,
-                    expected_key,
-                } => {
-                    error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                    error!("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!    @");
-                    error!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                    error!("Host: {}:{}", self.server_host, self.server_port);
-                    error!(
-                        "Expected: {} {}...",
-                        expected_type,
-                        &expected_key[..expected_key.len().min(20)]
-                    );
-                    error!("Got: {} {}", key_type, fingerprint);
-                    error!("If this is expected, remove the old key from known_hosts");
-                    false
-                },
-                VerificationResult::Revoked => {
-                    error!(
-                        "Host key has been revoked for {}:{}",
-                        self.server_host, self.server_port
-                    );
-                    false
-                },
-            }
-        } else {
-            error!("KnownHostsFile mode but store not initialized");
-            false
-        }
-    }
-
-    /// 保存主机密钥到 known_hosts
-    fn save_host_key(&self, key_type: &KeyType, key_data: &str) {
-        let mut store_guard = self.known_hosts_store.lock();
-
-        if let Some(store) = store_guard.as_mut() {
-            store.add_or_update(
+        let Some(remember) = self
+            .request_host_key_confirm(
                 &self.server_host,
                 self.server_port,
-                key_type.clone(),
-                key_data.to_string(),
-            );
-
-            if let Err(e) = store.save() {
-                warn!("Failed to save known_hosts: {}", e);
-            } else {
-                info!(
-                    "Saved host key for {}:{} to known_hosts",
-                    self.server_host, self.server_port
-                );
-            }
+                key.algorithm().as_str(),
+                &key.fingerprint(HashAlg::Sha256).to_string(),
+            )
+            .await
+        else {
+            return false;
+        };
+        // A second prompt or an external editor could have changed trust while
+        // the user was deciding. Even one-time acceptance must recheck.
+        match self.lookup(key, remember).await {
+            Decision::Trusted => true,
+            Decision::Unknown => !remember,
+            Decision::Blocked => self.block_host_key(Block::Unverified),
+            Decision::Changed { saved, received } => {
+                self.block_host_key(Block::Changed { saved, received })
+            },
         }
-    }
-
-    /// 获取 known_hosts 存储路径
-    pub fn known_hosts_path(&self) -> Option<PathBuf> {
-        let store_guard = self.known_hosts_store.lock();
-        store_guard.as_ref().map(|s| s.path().to_path_buf())
     }
 }
 
@@ -618,14 +263,25 @@ impl Handler for SshHandler {
     /// 支持异步主机密钥确认，当需要用户确认时会等待用户响应
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        presented: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        info!(
-            "Checking server key for {}:{}",
-            self.server_host, self.server_port
-        );
-
-        let accepted = self.verify_host_key_async(server_public_key).await;
+        // A host certificate requires principal, time and CA validation.
+        let PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = presented
+        else {
+            return Ok(self.block_host_key(Block::Unverified));
+        };
+        let accepted = if let Some(pending) = self.pending.take() {
+            tokio::select! {
+                biased;
+                _=pending.cancelled()=>false,
+                accepted=self.verify_host_key_async(server_public_key)=>accepted,
+            }
+        } else {
+            self.verify_host_key_async(server_public_key).await
+        };
 
         if accepted {
             self.set_state(HandlerState::HostKeyVerified);
@@ -646,10 +302,10 @@ impl Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         debug!("Received {} bytes on channel {:?}", data.len(), channel);
 
-        if let Some(ref sender) = self.data_sender {
-            if let Err(e) = sender.send(data.to_vec()) {
-                error!("Failed to send data to receiver: {}", e);
-            }
+        if let Some(ref sender) = self.data_sender
+            && let Err(e) = sender.send(data.to_vec())
+        {
+            error!("Failed to send data to receiver: {}", e);
         }
 
         Ok(())
@@ -671,10 +327,10 @@ impl Handler for SshHandler {
         );
 
         // 将stderr 数据也发送到主数据流
-        if let Some(ref sender) = self.data_sender {
-            if let Err(e) = sender.send(data.to_vec()) {
-                error!("Failed to send extended data to receiver: {}", e);
-            }
+        if let Some(ref sender) = self.data_sender
+            && let Err(e) = sender.send(data.to_vec())
+        {
+            error!("Failed to send extended data to receiver: {}", e);
         }
 
         Ok(())
@@ -801,8 +457,7 @@ mod tests {
             false,
         );
         // 验证 known_hosts 存储已初始化
-        let store_guard = handler.known_hosts_store.lock();
-        assert!(store_guard.is_some());
+        assert!(handler.known_hosts_path().is_some());
     }
 
     #[test]
@@ -817,8 +472,7 @@ mod tests {
         );
 
         // AutoAccept 模式不需要 known_hosts 存储
-        let store_guard = handler.known_hosts_store.lock();
-        assert!(store_guard.is_none());
+        assert!(handler.known_hosts_path().is_none());
     }
 
     #[test]

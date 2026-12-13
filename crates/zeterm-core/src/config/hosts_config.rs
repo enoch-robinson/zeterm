@@ -73,8 +73,10 @@ pub struct HostEntry {
 /// 认证类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AuthType {
     /// 密码认证
+    #[default]
     Password,
     /// 公钥认证
     PublicKey,
@@ -82,14 +84,8 @@ pub enum AuthType {
     Agent,
 }
 
-impl Default for AuthType {
-    fn default() -> Self {
-        Self::Password
-    }
-}
-
 /// 分组配置
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GroupConfig {
     /// 分组显示名称
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,18 +106,6 @@ pub struct GroupConfig {
     /// 排序优先级（数字越小越靠前）
     #[serde(default)]
     pub order: i32,
-}
-
-impl Default for GroupConfig {
-    fn default() -> Self {
-        Self {
-            display_name: None,
-            description: None,
-            color: None,
-            icon: None,
-            order: 0,
-        }
-    }
 }
 
 /// 密码引用类型

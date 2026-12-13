@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sqlx::{Row, SqlitePool};
+use zeterm_core::config::PasswordRef;
 use zeterm_core::entities::{AuthConfig, HostConfig, HostId};
 
 /// 主机配置仓库接口
@@ -18,7 +19,7 @@ pub trait HostRepository: Send + Sync {
     /// 按分组列出主机配置
     async fn list_by_group(&self, group: &str) -> Result<Vec<HostConfig>>;
 
-    /// 搜索主机配置（按名称、主机地址、用户名）
+    /// 按名称、地址、用户、描述、组或标签搜索，查询为字面子串
     async fn search(&self, query: &str) -> Result<Vec<HostConfig>>;
 
     /// 获取指定 ID 的主机配置
@@ -49,6 +50,28 @@ impl SqliteHostRepository {
     /// 创建新的仓库实例
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
+    }
+
+    // Historical rows remain readable for migration. Never write back inline
+    // secrets (including unprefixed legacy values) when editing those rows.
+    fn encode_auth(auth: &AuthConfig) -> Result<String> {
+        let reference = match auth {
+            AuthConfig::Password { password_ref } => Some(password_ref),
+            AuthConfig::PublicKey { passphrase_ref, .. } => passphrase_ref.as_ref(),
+            AuthConfig::Agent => None,
+        };
+        if let Some(value) = reference {
+            let explicit = value.starts_with("keychain:") || value.starts_with("env:");
+            if !explicit
+                || !matches!(
+                    PasswordRef::parse_validated(value),
+                    Ok(PasswordRef::Keychain(_) | PasswordRef::Env(_))
+                )
+            {
+                anyhow::bail!("请先将凭据迁移到安全存储，再保存主机");
+            }
+        }
+        serde_json::to_string(auth).context("序列化认证配置失败")
     }
 
     /// 将数据库行转换为 HostConfig
@@ -83,7 +106,10 @@ impl SqliteHostRepository {
             id: Some(HostId::new(id)),
             name,
             host,
-            port: port as u16,
+            port: u16::try_from(port)
+                .ok()
+                .filter(|p| *p != 0)
+                .context("主机端口超出有效范围")?,
             username,
             auth_config,
             group: group_name,
@@ -111,7 +137,7 @@ impl HostRepository for SqliteHostRepository {
             SELECT id, name, host, port, username, auth_config,
                    group_name, tags, description, created_at, updated_at
             FROM hosts
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             "#,
         )
         .fetch_all(&self.pool)
@@ -134,7 +160,7 @@ impl HostRepository for SqliteHostRepository {
                    group_name, tags, description, created_at, updated_at
             FROM hosts
             WHERE group_name = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             "#,
         )
         .bind(group)
@@ -152,32 +178,27 @@ impl HostRepository for SqliteHostRepository {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<HostConfig>> {
-        let search_pattern = format!("%{}%", query);
-
+        // User text is literal, not a LIKE pattern. Match decoded tag values
+        // individually so JSON punctuation and escapes cannot create hits.
         let rows = sqlx::query(
             r#"
             SELECT id, name, host, port, username, auth_config,
                    group_name, tags, description, created_at, updated_at
             FROM hosts
-            WHERE name LIKE ? OR host LIKE ? OR username LIKE ? OR description LIKE ?
-            ORDER BY created_at DESC
+            WHERE instr(lower(name), ?1) OR instr(lower(host), ?1)
+               OR instr(lower(username), ?1) OR instr(lower(description), ?1)
+               OR instr(lower(group_name), ?1)
+               OR EXISTS (SELECT 1 FROM json_each(hosts.tags) AS tag
+                          WHERE tag.type = 'text' AND instr(lower(tag.value), ?1))
+            ORDER BY created_at DESC, id DESC
             "#,
         )
-        .bind(&search_pattern)
-        .bind(&search_pattern)
-        .bind(&search_pattern)
-        .bind(&search_pattern)
+        .bind(query.trim().to_ascii_lowercase())
         .fetch_all(&self.pool)
         .await
         .context("搜索主机配置失败")?;
 
-        let mut configs = Vec::new();
-        for row in &rows {
-            let config = Self::row_to_host_config(row)?;
-            configs.push(config);
-        }
-
-        Ok(configs)
+        rows.iter().map(Self::row_to_host_config).collect()
     }
 
     async fn get(&self, id: HostId) -> Result<Option<HostConfig>> {
@@ -207,8 +228,7 @@ impl HostRepository for SqliteHostRepository {
         config.validate().context("主机配置验证失败")?;
 
         // 序列化认证配置和标签
-        let auth_config_json =
-            serde_json::to_string(&config.auth_config).context("序列化认证配置失败")?;
+        let auth_config_json = Self::encode_auth(&config.auth_config)?;
 
         let tags_json = if config.tags.is_empty() {
             None
@@ -250,8 +270,7 @@ impl HostRepository for SqliteHostRepository {
             .ok_or_else(|| anyhow::anyhow!("主机配置缺少 ID"))?;
 
         // 序列化认证配置和标签
-        let auth_config_json =
-            serde_json::to_string(&config.auth_config).context("序列化认证配置失败")?;
+        let auth_config_json = Self::encode_auth(&config.auth_config)?;
 
         let tags_json = if config.tags.is_empty() {
             None
@@ -357,6 +376,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reject_inline_secrets_without_overwriting_saved_authentication() {
+        let (db, dir) = setup_test_db().await;
+        let repo = SqliteHostRepository::new(db.pool().clone());
+        let mut host = HostConfig::new(
+            "node".into(),
+            "fixture.invalid".into(),
+            "ops".into(),
+            AuthConfig::agent(),
+        );
+        let id = repo.create(&host).await.unwrap();
+        host.id = Some(id);
+        let key = dir.path().join("fixture.key");
+        std::fs::write(&key, []).unwrap();
+        for auth in [
+            AuthConfig::password("plain:fixture-only".into()),
+            AuthConfig::password("fixture-only".into()),
+            AuthConfig::public_key(key, Some("plain:fixture-only".into())),
+        ] {
+            host.auth_config = auth;
+            for result in [
+                repo.create(&host).await.map(|_| ()),
+                repo.update(&host).await,
+            ] {
+                assert!(!format!("{:#}", result.unwrap_err()).contains("fixture-only"));
+            }
+        }
+        assert_eq!(repo.count().await.unwrap(), 1);
+        assert_eq!(
+            repo.get(id).await.unwrap().unwrap().auth_config,
+            AuthConfig::agent()
+        );
+    }
+
+    #[tokio::test]
     async fn test_create_and_get_host() {
         let (db, _temp_dir) = setup_test_db().await;
         let repo = SqliteHostRepository::new(db.pool().clone());
@@ -441,6 +494,48 @@ mod tests {
 
         let retrieved = repo.get(id).await.unwrap();
         assert!(retrieved.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_decodes_tags_and_treats_wildcards_as_literal_text() {
+        let (db, _dir) = setup_test_db().await;
+        let repo = SqliteHostRepository::new(db.pool().clone());
+        let host = HostConfig::new(
+            "节点".into(),
+            "demo.invalid".into(),
+            "ops".into(),
+            AuthConfig::agent(),
+        );
+        let first = repo
+            .create(
+                &host
+                    .clone()
+                    .with_tags(vec!["蓝色_50%".into(), "a\"b".into()]),
+            )
+            .await
+            .unwrap();
+        let second = repo
+            .create(&host.with_group("East/生产".into()))
+            .await
+            .unwrap();
+        for term in ["蓝色", "_", "%", "a\"b"] {
+            let matches = repo.search(term).await.unwrap();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].id, Some(first));
+        }
+        assert!(repo.search("[").await.unwrap().is_empty());
+        assert_eq!(
+            repo.search(" east/生产 ").await.unwrap()[0].id,
+            Some(second)
+        );
+        let ids: Vec<_> = repo
+            .search("节点")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(ids, [Some(second), Some(first)]);
     }
 
     #[tokio::test]

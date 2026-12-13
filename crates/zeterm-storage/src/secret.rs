@@ -5,7 +5,7 @@
 //! # 支持的平台
 //!
 //! - **macOS**: Keychain Access
-//! - **Windows**: SQLite (替代 Credential Manager，避免线程隔离问题)
+//! - **Windows**: Credential Manager（旧 SQLite 仅作只读迁移）
 //! - **Linux**: Secret Service (GNOME Keyring / KWallet)
 //!
 //! # 示例
@@ -29,15 +29,12 @@
 //! # }
 //! ```
 
-use anyhow::{Context, Result, bail};
+use age::secrecy::{ExposeSecret, SecretString};
+use anyhow::{Result, bail};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::RwLock;
-use tracing::{debug, error, info, warn};
+use tracing::warn;
 use zeterm_core::config::PasswordRef;
-
-use crate::Database;
-use sqlx::SqlitePool;
 
 /// 服务名称（用于在系统密钥链中标识应用）
 const SERVICE_NAME: &str = "zeterm";
@@ -197,25 +194,34 @@ impl KeyringSecretStore {
 
     /// 创建 keyring Entry
     fn entry(&self, key: &str) -> Result<keyring::Entry> {
-        debug!(service = %self.service, key = %key, "Creating keyring entry");
-        let entry = keyring::Entry::new(&self.service, key).context("创建密钥链条目失败")?;
-        info!(service = %self.service, key = %key, "Keyring entry created successfully");
-        Ok(entry)
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        )) {
+            bail!("当前平台没有可用的系统密钥链");
+        }
+        keyring::Entry::new(&self.service, key).map_err(|_| anyhow::anyhow!("创建密钥链条目失败"))
     }
+}
 
-    /// 诊断：检查特定 key 是否存在于 keychain 中
-    pub fn diagnose_key(&self, key: &str) {
-        info!(service = %self.service, key = %key, "=== Keychain Diagnostic ===");
-        match self.get_password(key) {
-            Ok(Some(pwd)) => {
-                info!(key = %key, password_len = pwd.len(), "✓ Password found in keychain");
-            },
-            Ok(None) => {
-                warn!(key = %key, "✗ Password NOT found in keychain");
-            },
-            Err(e) => {
-                error!(key = %key, error = %e, "✗ Error accessing keychain");
-            },
+/// A failed store must never turn into a plaintext reference. Keep the secret
+/// available for an explicit one-time operation, without an implicit retry.
+#[must_use = "tell the user whether the credential was saved"]
+pub enum SaveOutcome {
+    Saved(PasswordRef),
+    Unconfirmed(SecretString),
+}
+
+impl KeyringSecretStore {
+    /// Blocking system call. The caller has explicitly requested persistence.
+    /// Never derive the entry name from a hostname, username or path.
+    pub fn save_credential(&self, id: uuid::Uuid, secret: SecretString) -> SaveOutcome {
+        let key = format!("credential:{id}");
+        match self.set_password(&key, secret.expose_secret()) {
+            Ok(()) => SaveOutcome::Saved(PasswordRef::Keychain(key)),
+            Err(_) => SaveOutcome::Unconfirmed(secret),
         }
     }
 }
@@ -228,244 +234,32 @@ impl Default for KeyringSecretStore {
 
 impl SecretStore for KeyringSecretStore {
     fn set_password(&self, key: &str, password: &str) -> Result<()> {
-        debug!(key = %key, service = %self.service, "Storing password in keyring");
-
-        let entry = self.entry(key)?;
-        info!(key = %key, service = %self.service, "Keyring entry created, attempting to store password");
-        entry
+        self.entry(key)?
             .set_password(password)
-            .with_context(|| format!("存储密码失败: service={}, key={}", self.service, key))?;
-
-        info!(key = %key, service = %self.service, "Password stored successfully");
-        Ok(())
+            .map_err(|_| anyhow::anyhow!("密钥链未确认保存"))
     }
 
     fn get_password(&self, key: &str) -> Result<Option<String>> {
-        debug!(key = %key, service = %self.service, "Retrieving password from keyring");
-
-        let entry = self.entry(key)?;
-        info!(key = %key, service = %self.service, "Keyring entry created, attempting to retrieve password");
-        match entry.get_password() {
-            Ok(password) => {
-                info!(key = %key, service = %self.service, password_len = password.len(), "Password retrieved successfully");
-                Ok(Some(password))
-            },
-            Err(keyring::Error::NoEntry) => {
-                warn!(key = %key, service = %self.service, "Password not found in keyring");
-                Ok(None)
-            },
-            Err(e) => {
-                error!(key = %key, service = %self.service, error = %e, "Failed to retrieve password from keyring");
-                Err(e)
-                    .with_context(|| format!("获取密码失败: service={}, key={}", self.service, key))
-            },
+        match self.entry(key)?.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => bail!("读取密钥链失败"),
         }
     }
 
     fn delete_password(&self, key: &str) -> Result<bool> {
-        debug!(key = %key, "Deleting password from keyring");
-
-        let entry = self.entry(key)?;
-        match entry.delete_credential() {
-            Ok(()) => {
-                info!(key = %key, "Password deleted successfully");
-                Ok(true)
-            },
-            Err(keyring::Error::NoEntry) => {
-                debug!(key = %key, "Password not found, nothing to delete");
-                Ok(false)
-            },
-            Err(e) => {
-                warn!(key = %key, error = %e, "Failed to delete password");
-                Err(e).with_context(|| format!("删除密码失败: {}", key))
-            },
+        match self.entry(key)?.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => bail!("删除密钥链条目失败"),
         }
-    }
-}
-
-/// SQLite SecretStore 实现
-///
-/// 用于 Windows 平台替代 Credential Manager，避免线程隔离问题。
-/// 密码存储在 SQLite 数据库中，依赖文件系统权限保护。
-#[derive(Debug, Clone)]
-pub struct SqliteSecretStore {
-    /// 数据库连接
-    db: Arc<Database>,
-}
-
-impl SqliteSecretStore {
-    /// 创建新的 SQLite SecretStore
-    pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
-    }
-}
-
-impl SqliteSecretStore {
-    /// 获取数据库连接池的引用
-    fn pool(&self) -> &SqlitePool {
-        self.db.pool()
-    }
-}
-
-impl SecretStore for SqliteSecretStore {
-    fn set_password(&self, key: &str, password: &str) -> Result<()> {
-        debug!(key = %key, "Storing password in SQLite");
-
-        let now = chrono::Utc::now().timestamp();
-        let pool = self.pool().clone();
-
-        // 使用阻塞线程执行数据库操作
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(async {
-                    sqlx::query(
-                        r#"
-                        INSERT INTO secrets (key, password, created_at, updated_at)
-                        VALUES (?1, ?2, ?3, ?3)
-                        ON CONFLICT(key) DO UPDATE SET
-                            password = excluded.password,
-                            updated_at = excluded.updated_at
-                        "#,
-                    )
-                    .bind(key)
-                    .bind(password)
-                    .bind(now)
-                    .execute(&pool)
-                    .await
-                    .context("存储密码到 SQLite 失败")
-                })
-            })
-            .join()
-            .expect("SQLite password storage thread panicked")
-        })?;
-
-        info!(key = %key, "Password stored successfully in SQLite");
-        Ok(())
-    }
-
-    fn get_password(&self, key: &str) -> Result<Option<String>> {
-        debug!(key = %key, "Retrieving password from SQLite");
-
-        let pool = self.pool().clone();
-        let password: Option<String> = std::thread::scope(|s| {
-            s.spawn(move || {
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(async {
-                    sqlx::query_scalar::<_, String>("SELECT password FROM secrets WHERE key = ?1")
-                        .bind(key)
-                        .fetch_optional(&pool)
-                        .await
-                        .context("从 SQLite 读取密码失败")
-                })
-            })
-            .join()
-            .expect("SQLite password retrieval thread panicked")
-        })?;
-
-        if password.is_some() {
-            debug!(key = %key, "Password retrieved successfully from SQLite");
-        } else {
-            debug!(key = %key, "Password not found in SQLite");
-        }
-
-        Ok(password)
-    }
-
-    fn delete_password(&self, key: &str) -> Result<bool> {
-        debug!(key = %key, "Deleting password from SQLite");
-
-        let pool = self.pool().clone();
-        let result = std::thread::scope(|s| {
-            s.spawn(move || {
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(async {
-                    let result = sqlx::query("DELETE FROM secrets WHERE key = ?1")
-                        .bind(key)
-                        .execute(&pool)
-                        .await
-                        .context("从 SQLite 删除密码失败")?;
-
-                    Ok::<_, anyhow::Error>(result.rows_affected() > 0)
-                })
-            })
-            .join()
-            .expect("SQLite password deletion thread panicked")
-        })?;
-
-        if result {
-            info!(key = %key, "Password deleted successfully from SQLite");
-        } else {
-            debug!(key = %key, "Password not found in SQLite, nothing to delete");
-        }
-
-        Ok(result)
-    }
-
-    fn has_password(&self, key: &str) -> Result<bool> {
-        let pool = self.pool().clone();
-        let count: i64 = std::thread::scope(|s| {
-            s.spawn(move || {
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(async {
-                    sqlx::query_scalar("SELECT COUNT(*) FROM secrets WHERE key = ?1")
-                        .bind(key)
-                        .fetch_one(&pool)
-                        .await
-                        .context("查询 SQLite 密码存在性失败")
-                })
-            })
-            .join()
-            .expect("SQLite password check thread panicked")
-        })?;
-
-        Ok(count > 0)
-    }
-
-    fn list_keys(&self) -> Result<Vec<String>> {
-        let pool = self.pool().clone();
-        let keys: Vec<String> = std::thread::scope(|s| {
-            s.spawn(move || {
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(async {
-                    sqlx::query_scalar("SELECT key FROM secrets ORDER BY key")
-                        .fetch_all(&pool)
-                        .await
-                        .context("列出 SQLite 密码键失败")
-                })
-            })
-            .join()
-            .expect("SQLite password list thread panicked")
-        })?;
-
-        Ok(keys)
-    }
-
-    fn clear_all(&self) -> Result<()> {
-        let pool = self.pool().clone();
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(async {
-                    sqlx::query("DELETE FROM secrets")
-                        .execute(&pool)
-                        .await
-                        .context("清空 SQLite 密码表失败")
-                })
-            })
-            .join()
-            .expect("SQLite password clear thread panicked")
-        })?;
-
-        info!("All passwords cleared from SQLite");
-        Ok(())
     }
 }
 
 /// 内存 SecretStore 实现
 ///
 /// 仅用于测试，密码存储在内存中，程序退出后丢失。
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemorySecretStore {
     /// 内存存储
     secrets: RwLock<HashMap<String, String>>,
@@ -555,26 +349,18 @@ impl<S: SecretStore> PasswordResolver<S> {
         }
 
         if let Some(key) = password_ref.strip_prefix("keychain:") {
-            debug!(key = %key, "Resolving password from keychain");
             self.store.get_password(key)
         } else if let Some(var) = password_ref.strip_prefix("env:") {
-            debug!(var = %var, "Resolving password from environment variable");
             match std::env::var(var) {
                 Ok(value) => Ok(Some(value)),
-                Err(std::env::VarError::NotPresent) => {
-                    debug!(var = %var, "Environment variable not set");
-                    Ok(None)
-                },
-                Err(e) => {
-                    bail!("读取环境变量 {} 失败: {}", var, e);
-                },
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(_) => bail!("环境变量不是有效 Unicode"),
             }
         } else if let Some(plain) = password_ref.strip_prefix("plain:") {
             warn!("Using plain text password (not recommended for production)");
             Ok(Some(plain.to_string()))
         } else {
             // 默认作为 keychain 引用处理
-            debug!(key = %password_ref, "Resolving password from keychain (default)");
             self.store.get_password(password_ref)
         }
     }
@@ -661,17 +447,11 @@ impl<S: SecretStore> SecretHelper<S> {
     /// ```
     pub fn resolve_password_ref(&self, password_ref: &PasswordRef) -> Result<Option<String>> {
         match password_ref {
-            PasswordRef::Keychain(key) => {
-                debug!(key = %key, "Resolving password from keychain");
-                self.store.get_password(key)
-            },
-            PasswordRef::Env(var) => {
-                debug!(var = %var, "Resolving password from environment variable");
-                match std::env::var(var) {
-                    Ok(value) => Ok(Some(value)),
-                    Err(std::env::VarError::NotPresent) => Ok(None),
-                    Err(e) => bail!("读取环境变量 {} 失败: {}", var, e),
-                }
+            PasswordRef::Keychain(key) => self.store.get_password(key),
+            PasswordRef::Env(var) => match std::env::var(var) {
+                Ok(value) => Ok(Some(value)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(_) => bail!("环境变量不是有效 Unicode"),
             },
             PasswordRef::Plain(plain) => {
                 warn!(
@@ -776,61 +556,9 @@ impl Default for SecretHelper<KeyringSecretStore> {
     }
 }
 
-impl SecretHelper<KeyringSecretStore> {
-    /// 诊断 keychain 中特定 key 的状态
-    pub fn diagnose_key(&self, key: &str) {
-        info!(service = "zeterm", key = %key, "=== Keychain Diagnostic ===");
-
-        let store = self.store();
-        match store.get_password(key) {
-            Ok(Some(pwd)) => {
-                info!(key = %key, password_len = pwd.len(), "✓ Password found in keychain");
-            },
-            Ok(None) => {
-                warn!(key = %key, "✗ Password NOT found in keychain");
-            },
-            Err(e) => {
-                error!(key = %key, error = %e, "✗ Error accessing keychain");
-            },
-        }
-    }
-
-    /// 对比保存和读取时使用的 key 是否一致
-    pub fn verify_key_consistency(&self, username: &str, host: &str, port: u16, stored_key: &str) {
-        let expected_key = SecretKeyGenerator::host_password(username, host, port);
-
-        info!(
-            username = %username,
-            host = %host,
-            port = %port,
-            expected_key = %expected_key,
-            stored_key = %stored_key,
-            "=== Key Consistency Check ==="
-        );
-
-        if expected_key == stored_key {
-            info!("✓ Keys match");
-        } else {
-            error!("✗ Keys DO NOT match!");
-            error!("  Expected: {}", expected_key);
-            error!("  Stored:   {}", stored_key);
-        }
-
-        // 检查两个 key 是否都能在 keychain 中找到
-        self.diagnose_key(&expected_key);
-        self.diagnose_key(stored_key);
-    }
-}
-
 /// 创建默认的 SecretHelper（使用系统密钥链）
 pub fn default_secret_helper() -> SecretHelper<KeyringSecretStore> {
     SecretHelper::with_keyring()
-}
-
-/// 创建用于 Windows 的 SecretHelper（使用 SQLite 存储）
-#[cfg(target_os = "windows")]
-pub fn default_secret_helper_windows(db: Arc<Database>) -> SecretHelper<SqliteSecretStore> {
-    SecretHelper::new(SqliteSecretStore::new(db))
 }
 
 #[cfg(test)]

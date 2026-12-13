@@ -1,0 +1,13 @@
+11:32:45.360503 write(2<target/zeterm-tmp/#3590812>(deleted), ""..., 396) = 396 <0.585869>
+ > /usr/lib64/libc.so.6(__syscall_cancel_arch+0x32) [0xf6332]
+ > /usr/lib64/libc.so.6(__write+0x54) [0x166024]
+ > target/release/zeterm() [0x14829a2]
+ > target/release/zeterm() [0x5fc763]
+ > target/release/zeterm() [0x5fd47a]
+ > target/release/zeterm() [0xf44f67]
+ > target/release/zeterm() [0xecfe13]
+ > /usr/lib64/libglib-2.0.so.0.9000.1(g_timeout_dispatch+0x31) [0xf9b01]
+ > /usr/lib64/libglib-2.0.so.0.9000.1(g_main_context_dispatch_unlocked+0x1e3) [0xf9563]
+ > /usr/lib64/libglib-2.0.so.0.9000.1(g_main_context_iterate_unlocked.isra.0+0x357) [0xfa9e7]
+ > /usr/lib64/libglib-2.0.so.0.9000.1(g_main_context_iteration+0x32) [0xfab12]
+ > /usr/lib64/libgio-2.0.so.0.9000.1(g_application_run+0x20c) [0x169d7c]

@@ -69,5 +69,5 @@ impl ConnectionError {
 
 ## 四、相关文档
 
-- [API.md](../API.md) - 完整错误类型定义
-- [ARCHITECTURE.md](../ARCHITECTURE.md) - 架构总览
+- [源码](../../crates/zeterm-core/src/errors) - 完整错误类型定义
+- [架构与迁移](../nsh/ARCHITECTURE.md) - 架构总览

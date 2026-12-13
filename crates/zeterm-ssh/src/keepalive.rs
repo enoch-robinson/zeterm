@@ -114,7 +114,7 @@ impl KeepaliveState {
 }
 
 /// 心跳统计信息
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct KeepaliveStats {
     /// 发送的心跳数
     pub sent_count: u64,
@@ -128,19 +128,6 @@ pub struct KeepaliveStats {
     pub last_received: Option<Instant>,
     /// 平均往返时间
     pub avg_rtt: Option<Duration>,
-}
-
-impl Default for KeepaliveStats {
-    fn default() -> Self {
-        Self {
-            sent_count: 0,
-            received_count: 0,
-            missed_count: 0,
-            last_sent: None,
-            last_received: None,
-            avg_rtt: None,
-        }
-    }
 }
 
 impl KeepaliveStats {

@@ -28,23 +28,23 @@ use zeterm_ssh::{
 
 #[test]
 fn test_key_type_from_str() {
-    assert_eq!(KeyType::from_str("ssh-rsa"), KeyType::Rsa);
-    assert_eq!(KeyType::from_str("ssh-ed25519"), KeyType::Ed25519);
+    assert_eq!(KeyType::from("ssh-rsa"), KeyType::Rsa);
+    assert_eq!(KeyType::from("ssh-ed25519"), KeyType::Ed25519);
     assert_eq!(
-        KeyType::from_str("ecdsa-sha2-nistp256"),
+        KeyType::from("ecdsa-sha2-nistp256"),
         KeyType::EcdsaSha2Nistp256
     );
     assert_eq!(
-        KeyType::from_str("ecdsa-sha2-nistp384"),
+        KeyType::from("ecdsa-sha2-nistp384"),
         KeyType::EcdsaSha2Nistp384
     );
     assert_eq!(
-        KeyType::from_str("ecdsa-sha2-nistp521"),
+        KeyType::from("ecdsa-sha2-nistp521"),
         KeyType::EcdsaSha2Nistp521
     );
 
     // 未知类型
-    match KeyType::from_str("unknown-type") {
+    match KeyType::from("unknown-type") {
         KeyType::Unknown(s) => assert_eq!(s, "unknown-type"),
         _ => panic!("Expected Unknown variant"),
     }

@@ -130,6 +130,6 @@ BoxStream<Vec<u8>> (流式)
 
 ## 八、相关文档
 
-- [API.md](../API.md) - 接口定义
-- [ARCHITECTURE.md](../ARCHITECTURE.md) - 架构总览
+- [源码](../../crates/zeterm-ssh/src/lib.rs) - 接口定义
+- [架构与迁移](../nsh/ARCHITECTURE.md) - 架构总览
 - [PERSISTENCE.md](../PERSISTENCE.md) - 主机密钥存储

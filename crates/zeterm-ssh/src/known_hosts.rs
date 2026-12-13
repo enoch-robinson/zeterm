@@ -34,9 +34,8 @@ pub enum KeyType {
     Unknown(String),
 }
 
-impl KeyType {
-    /// 从字符串解析密钥类型
-    pub fn from_str(s: &str) -> Self {
+impl From<&str> for KeyType {
+    fn from(s: &str) -> Self {
         match s {
             "ssh-rsa" => Self::Rsa,
             "ssh-ed25519" => Self::Ed25519,
@@ -46,7 +45,9 @@ impl KeyType {
             other => Self::Unknown(other.to_string()),
         }
     }
+}
 
+impl KeyType {
     /// 转换为字符串
     pub fn as_str(&self) -> &str {
         match self {
@@ -115,75 +116,58 @@ impl HostKeyEntry {
     /// - 纯主机名条目（如 "example.com"）只匹配标准端口 22
     /// - 带端口条目（如 "[example.com]:2222"）只匹配指定端口
     pub fn matches_host(&self, hostname: &str, port: u16) -> bool {
-        let host_with_port = format!("[{}]:{}", hostname, port);
-
-        for h in &self.hostnames {
-            // 检查是否匹配带端口格式
-            if h == &host_with_port {
-                return true;
-            }
-
-            // 只有标准端口 22 才匹配纯主机名格式的条目
-            if port == 22 && h == hostname {
-                return true;
-            }
-
-            // 支持通配符匹配
-            if h.contains('*') || h.contains('?') {
-                // 带端口格式的通配符匹配
-                if Self::wildcard_match(h, &host_with_port) {
-                    return true;
-                }
-                // 只有标准端口 22 才匹配纯主机名格式的通配符
-                if port == 22 && Self::wildcard_match(h, hostname) {
-                    return true;
-                }
-            }
-        }
-        false
+        Self::matches_patterns(&self.hostnames, hostname, port)
     }
 
-    /// 简单的通配符匹配
+    pub(crate) fn matches_patterns(patterns: &[String], hostname: &str, port: u16) -> bool {
+        let hostname = hostname.to_ascii_lowercase();
+        let with_port = format!("[{hostname}]:{port}");
+        let mut matched = false;
+        for pattern in patterns {
+            let (negative, pattern) = match pattern.strip_prefix('!') {
+                Some(pattern) => (true, pattern),
+                None => (false, pattern.as_str()),
+            };
+            let pattern = pattern.to_ascii_lowercase();
+            let target = if pattern.starts_with('[') {
+                &with_port
+            } else if port == 22 {
+                &hostname
+            } else {
+                continue;
+            };
+            if Self::wildcard_match(&pattern, target) {
+                if negative {
+                    return false;
+                }
+                matched = true;
+            }
+        }
+        matched
+    }
+
+    // Iterative wildcard matching avoids unbounded recursion on imported patterns.
     fn wildcard_match(pattern: &str, text: &str) -> bool {
-        let pattern_chars: Vec<char> = pattern.chars().collect();
-        let text_chars: Vec<char> = text.chars().collect();
-        Self::wildcard_match_helper(&pattern_chars, &text_chars, 0, 0)
-    }
-
-    fn wildcard_match_helper(pattern: &[char], text: &[char], pi: usize, ti: usize) -> bool {
-        if pi == pattern.len() && ti == text.len() {
-            return true;
+        let pattern = pattern.as_bytes();
+        let text = text.as_bytes();
+        let (mut p, mut t) = (0, 0);
+        let mut star = None;
+        while t < text.len() {
+            if pattern.get(p) == Some(&b'*') {
+                p += 1;
+                star = Some((p, t));
+            } else if pattern.get(p).is_some_and(|&c| c == b'?' || c == text[t]) {
+                p += 1;
+                t += 1;
+            } else if let Some((restart, consumed)) = star {
+                p = restart;
+                t = consumed + 1;
+                star = Some((p, t));
+            } else {
+                return false;
+            }
         }
-        if pi == pattern.len() {
-            return false;
-        }
-
-        match pattern[pi] {
-            '*' => {
-                // * 匹配零个或多个字符
-                for i in ti..=text.len() {
-                    if Self::wildcard_match_helper(pattern, text, pi + 1, i) {
-                        return true;
-                    }
-                }
-                false
-            },
-            '?' => {
-                // ? 匹配单个字符
-                if ti < text.len() {
-                    Self::wildcard_match_helper(pattern, text, pi + 1, ti + 1)
-                } else {
-                    false
-                }
-            },
-            c => {
-                if ti < text.len() && text[ti] == c {
-                    Self::wildcard_match_helper(pattern, text, pi + 1, ti + 1)
-                } else {
-                    false
-                }
-            },
-        }
+        pattern[p..].iter().all(|&c| c == b'*')
     }
 
     /// 格式化为 known_hosts 行
@@ -212,7 +196,7 @@ impl HostKeyEntry {
         }
 
         let hostnames: Vec<String> = parts[0].split(',').map(|s| s.to_string()).collect();
-        let key_type = KeyType::from_str(parts[1]);
+        let key_type = KeyType::from(parts[1]);
         let key_data = parts[2].to_string();
         let comment = parts.get(3).map(|s| s.to_string());
 
@@ -515,9 +499,9 @@ mod tests {
 
     #[test]
     fn test_key_type_from_str() {
-        assert_eq!(KeyType::from_str("ssh-rsa"), KeyType::Rsa);
-        assert_eq!(KeyType::from_str("ssh-ed25519"), KeyType::Ed25519);
-        assert!(matches!(KeyType::from_str("unknown"), KeyType::Unknown(_)));
+        assert_eq!(KeyType::from("ssh-rsa"), KeyType::Rsa);
+        assert_eq!(KeyType::from("ssh-ed25519"), KeyType::Ed25519);
+        assert!(matches!(KeyType::from("unknown"), KeyType::Unknown(_)));
     }
 
     #[test]

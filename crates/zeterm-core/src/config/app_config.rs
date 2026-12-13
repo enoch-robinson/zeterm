@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// 应用主配置
 ///
 /// 包含所有配置项的顶层结构。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     /// 终端配置
     #[serde(default)]
@@ -26,17 +26,6 @@ pub struct AppConfig {
     /// 快捷键配置
     #[serde(default)]
     pub keybindings: KeybindingsConfig,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            terminal: TerminalConfig::default(),
-            appearance: AppearanceConfig::default(),
-            network: NetworkConfig::default(),
-            keybindings: KeybindingsConfig::default(),
-        }
-    }
 }
 
 impl AppConfig {
@@ -148,19 +137,15 @@ impl TerminalConfig {
 /// 光标样式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum CursorStyle {
     /// 块状光标
+    #[default]
     Block,
     /// 竖线光标
     Beam,
     /// 下划线光标
     Underline,
-}
-
-impl Default for CursorStyle {
-    fn default() -> Self {
-        Self::Block
-    }
 }
 
 /// 外观配置
