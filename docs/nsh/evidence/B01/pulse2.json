@@ -1,0 +1,142 @@
+{
+  "before": {
+    "layout": {
+      "ids": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "selected": 3,
+      "groups": [
+        {
+          "Cut": {
+            "id": 2,
+            "axis": "Horizontal",
+            "ratio": 0.5996094,
+            "children": [
+              {
+                "Cut": {
+                  "id": 3,
+                  "axis": "Vertical",
+                  "ratio": 0.3983364,
+                  "children": [
+                    {
+                      "Leaf": 1
+                    },
+                    {
+                      "Leaf": 3
+                    }
+                  ]
+                }
+              },
+              {
+                "Cut": {
+                  "id": 4,
+                  "axis": "Vertical",
+                  "ratio": 0.5,
+                  "children": [
+                    {
+                      "Leaf": 2
+                    },
+                    {
+                      "Leaf": 4
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "grids": {
+      "a": [
+        53,
+        9
+      ],
+      "b": [
+        34,
+        12
+      ],
+      "d": [
+        34,
+        12
+      ],
+      "c": [
+        53,
+        15
+      ]
+    }
+  },
+  "after": {
+    "layout": {
+      "ids": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "selected": 3,
+      "groups": [
+        {
+          "Cut": {
+            "id": 2,
+            "axis": "Horizontal",
+            "ratio": 0.5996094,
+            "children": [
+              {
+                "Cut": {
+                  "id": 3,
+                  "axis": "Vertical",
+                  "ratio": 0.3983364,
+                  "children": [
+                    {
+                      "Leaf": 1
+                    },
+                    {
+                      "Leaf": 3
+                    }
+                  ]
+                }
+              },
+              {
+                "Cut": {
+                  "id": 4,
+                  "axis": "Vertical",
+                  "ratio": 0.5,
+                  "children": [
+                    {
+                      "Leaf": 2
+                    },
+                    {
+                      "Leaf": 4
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "grids": {
+      "a": [
+        53,
+        9
+      ],
+      "b": [
+        34,
+        12
+      ],
+      "d": [
+        34,
+        12
+      ],
+      "c": [
+        53,
+        15
+      ]
+    }
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "grids": [
+    [
+      27,
+      13
+    ],
+    [
+      30,
+      13
+    ],
+    [
+      27,
+      13
+    ],
+    [
+      27,
+      14
+    ],
+    [
+      27,
+      13
+    ],
+    [
+      30,
+      13
+    ],
+    [
+      30,
+      14
+    ]
+  ],
+  "restored": [
+    30,
+    14
+  ],
+  "layout": {
+    "ids": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "selected": 4,
+    "groups": [
+      {
+        "Cut": {
+          "id": 2,
+          "axis": "Horizontal",
+          "ratio": 0.5,
+          "children": [
+            {
+              "Leaf": 1
+            },
+            {
+              "Cut": {
+                "id": 3,
+                "axis": "Horizontal",
+                "ratio": 0.45,
+                "children": [
+                  {
+                    "Leaf": 2
+                  },
+                  {
+                    "Cut": {
+                      "id": 4,
+                      "axis": "Vertical",
+                      "ratio": 0.45,
+                      "children": [
+                        {
+                          "Leaf": 3
+                        },
+                        {
+                          "Leaf": 4
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

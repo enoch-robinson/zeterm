@@ -1,0 +1,4 @@
+# NSH 0.9 creates independent workspaces. Use the same source for all
+# invocations so CLI metadata cannot invalidate the root Cargo.lock.
+[patch.crates-io]
+rsa = { path = "zeterm-nsh/tools/nsh-rsa-compat" }

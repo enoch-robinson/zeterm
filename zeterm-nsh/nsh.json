@@ -1,0 +1,9 @@
+{
+  "name": "Zeterm",
+  "id": "dev.zeterm.desktop",
+  "version": "0.1.0",
+  "build": 1,
+  "capabilities": { "clipboard": true, "windows": { "kinds": ["normal", "dialog"], "max": 2 } },
+  "rust": ".",
+  "root": "App"
+}

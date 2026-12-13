@@ -1,0 +1,58 @@
+[package]
+name = "zeterm-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+# Internal
+zeterm-core.workspace = true
+
+# Database
+sqlx.workspace = true
+
+# Async
+async-trait.workspace = true
+futures.workspace = true
+tokio.workspace = true
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+# Error handling
+thiserror.workspace = true
+anyhow.workspace = true
+
+# Logging
+tracing.workspace = true
+
+# Utilities
+dirs.workspace = true
+uuid.workspace = true
+
+# Encrypted local archives
+age = { version = "0.11.5", default-features = false }
+sha2 = "0.10"
+same-file = "1"
+zeroize = { version = "1", features = ["serde"] }
+tempfile = "3.8"
+
+# Without an explicit platform backend keyring 3 defaults to an in-memory mock.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios")))'.dependencies]
+keyring.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros"] }
